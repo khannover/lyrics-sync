@@ -988,6 +988,7 @@ async def extract_or_transcribe_lyrics(
                 else None
             ),
             "multilingual": transcription.multilingual,
+            "llm_polished": transcription.llm_polished,
             "genres": tag_result.get("genres", []),
             "style_tags": tag_result.get("style_tags", []),
             "style_prompt_raw": tag_result.get("style_prompt_raw"),

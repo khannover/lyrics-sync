@@ -157,6 +157,7 @@ class TextTranscriptionResult:
     language_probability: Optional[float] = None
     multilingual: bool = True
     used_vocal_focus: bool = False
+    llm_polished: bool = False
 
 
 MODEL_SIZE = os.environ.get("MODEL_SIZE", "base")
@@ -2113,6 +2114,16 @@ def transcribe_audio_with_metadata(
     detected_language = getattr(info, "language", None)
     raw_prob = getattr(info, "language_probability", None)
     language_probability = float(raw_prob) if raw_prob is not None else None
+    llm_polished = False
+    if final_text:
+        from app.lyrics_polisher import polish_transcribed_lyrics
+
+        final_text, llm_polished = polish_transcribed_lyrics(
+            final_text,
+            detected_language=detected_language,
+            job_id=job_id,
+        )
+        elapsed = time.monotonic() - started
     _job_log(
         job_id,
         "stage=transcribe_text_done",
@@ -2120,7 +2131,8 @@ def transcribe_audio_with_metadata(
         language_prob=f"{language_probability:.2f}" if language_probability is not None else "n/a",
         multilingual=used_multilingual,
         vocal_focus=used_vocal_focus,
-        lines=len(text_lines) if final_text else 0,
+        llm_polished=llm_polished,
+        lines=len(final_text.splitlines()) if final_text else 0,
         elapsed=f"{elapsed:.1f}s",
     )
     return TextTranscriptionResult(
@@ -2129,6 +2141,7 @@ def transcribe_audio_with_metadata(
         language_probability=language_probability if final_text else None,
         multilingual=used_multilingual,
         used_vocal_focus=used_vocal_focus,
+        llm_polished=llm_polished,
     )
 
 

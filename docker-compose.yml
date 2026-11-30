@@ -40,6 +40,12 @@ services:
       - LYRIC_SYNC_CALLBACK_SECRET=${LYRIC_SYNC_CALLBACK_SECRET:-}
       - LYRIC_SYNC_CALLBACK_URL_OVERRIDE=${LYRIC_SYNC_CALLBACK_URL_OVERRIDE:-}
       - LYRIC_SYNC_CALLBACK_RETRIES=5
+      - OLLAMA_URL=${OLLAMA_URL:-}
+      - OLLAMA_MODEL=${OLLAMA_MODEL:-gemma4:31b-cloud}
+      - OLLAMA_TIMEOUT_SECONDS=${OLLAMA_TIMEOUT_SECONDS:-30}
+      - ENABLE_LYRICS_LLM_POLISH=${ENABLE_LYRICS_LLM_POLISH:-true}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     restart: unless-stopped
     logging: *default-logging
     networks:
