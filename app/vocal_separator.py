@@ -17,7 +17,7 @@ from typing import Optional
 import librosa
 import numpy as np
 import soundfile as sf
-from scipy.signal import resample_poly
+from scipy.signal import butter, resample_poly, sosfiltfilt
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +74,89 @@ def assess_vocal_presence(wav_path: str) -> tuple[bool, float, float]:
         and active_ratio < INSTRUMENTAL_ACTIVE_RATIO_THRESHOLD
     )
     return has_vocals, p95_rms, active_ratio
+
+
+def prepare_vocals_for_transcription(
+    input_wav_path: str,
+    output_wav_path: str,
+    *,
+    job_id: Optional[str] = None,
+) -> str:
+    """
+    Condition an isolated 16 kHz vocal WAV for Whisper transcription:
+    1. 80 Hz high-pass filter to strip residual sub-bass / kick bleed.
+    2. Noise-gated soft-knee RMS leveling so quiet verses/whispers sit in
+       Whisper's sweet spot without inflating true instrumental pauses.
+    3. Peak normalization to -0.9 dBFS (0.90).
+
+    Returns *output_wav_path* on success, or *input_wav_path* if the file is
+    unavailable or conditioning fails.
+    """
+    if not input_wav_path or not os.path.isfile(input_wav_path):
+        return input_wav_path
+
+    try:
+        data, sr = sf.read(input_wav_path, dtype="float32")
+        if data.ndim > 1:
+            data = np.mean(data, axis=1, dtype=np.float32)
+        if data.size < 32 or sr <= 0:
+            return input_wav_path
+
+        # 1. Strip sub-80 Hz rumble / kick bleed that MDX-Net can leave behind
+        nyquist = sr * 0.5
+        if nyquist > 100.0:
+            sos = butter(4, 80.0 / nyquist, btype="highpass", output="sos")
+            data = sosfiltfilt(sos, data).astype(np.float32, copy=False)
+
+        # 2. Noise-gated soft-knee RMS leveling (100ms frames, smoothed over 300ms)
+        frame_len = max(1, int(sr * 0.1))
+        n_frames = max(1, (data.size + frame_len - 1) // frame_len)
+        padded_len = n_frames * frame_len
+        padded = np.pad(data, (0, padded_len - data.size), mode="constant")
+        frame_rms = np.sqrt(np.mean(padded.reshape(n_frames, frame_len) ** 2, axis=1))
+
+        if n_frames >= 3:
+            kernel = np.array([0.25, 0.5, 0.25], dtype=np.float32)
+            smooth_rms = np.convolve(frame_rms, kernel, mode="same")
+        else:
+            smooth_rms = frame_rms
+
+        gate_rms = 0.006  # ~ -44 dBFS: leave true pauses quiet
+        target_rms = 0.14  # ~ -17 dBFS: Whisper speech sweet spot
+        max_boost = 4.0  # +12 dB cap so whispers lift without amplifying hiss
+        gains = np.ones(n_frames, dtype=np.float32)
+        active = smooth_rms >= gate_rms
+        if np.any(active):
+            desired = target_rms / np.maximum(smooth_rms[active], 1e-6)
+            # Soft compression: blend toward desired gain (ratio ~2.5:1)
+            gains[active] = np.clip(np.power(desired, 0.6), 0.35, max_boost)
+
+        frame_centers = (np.arange(n_frames, dtype=np.float32) + 0.5) * frame_len
+        sample_idx = np.arange(data.size, dtype=np.float32)
+        sample_gain = np.interp(sample_idx, frame_centers, gains).astype(np.float32, copy=False)
+        conditioned = data * sample_gain
+
+        # 3. Peak normalize to 0.90 (-0.9 dBFS)
+        peak = float(np.max(np.abs(conditioned)))
+        if peak > 1e-4:
+            conditioned = conditioned * (0.90 / peak)
+        conditioned = np.clip(conditioned, -1.0, 1.0).astype(np.float32, copy=False)
+
+        sf.write(output_wav_path, conditioned, sr, subtype="PCM_16")
+        logger.info(
+            "[sync] job=%s stage=vocal_condition_done file=%s peak_in=%.3f",
+            job_id or "-",
+            Path(output_wav_path).name,
+            float(np.max(np.abs(data))),
+        )
+        return output_wav_path
+    except Exception as exc:
+        logger.warning(
+            "[sync] job=%s stage=vocal_condition_failed error=%s (using raw separated vocals)",
+            job_id or "-",
+            exc,
+        )
+        return input_wav_path
 
 
 _session = None

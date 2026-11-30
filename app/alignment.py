@@ -627,6 +627,138 @@ def _build_contiguous_clip_timestamps(duration_ms: int, window_sec: float = 30.0
     return clips if len(clips) >= 2 else None
 
 
+def _build_pause_aware_clip_timestamps(
+    wav_path: str,
+    duration_ms: int,
+    *,
+    min_window_sec: float = 16.0,
+    target_window_sec: float = 25.0,
+    max_window_sec: float = 29.5,
+) -> Optional[List[float]]:
+    """
+    Build contiguous [start, end, ...] windows for Whisper that cut at the quietest
+    vocal pauses (between min_window_sec and max_window_sec) instead of slicing
+    blindly every 30s through the middle of sung words/lines.
+
+    Falls back to `_build_contiguous_clip_timestamps` if *wav_path* is unavailable.
+    """
+    if duration_ms <= 0:
+        return None
+    duration_sec = round(duration_ms / 1000.0, 2)
+    if duration_sec <= max_window_sec:
+        return None
+    if not wav_path or not os.path.isfile(wav_path):
+        return _build_contiguous_clip_timestamps(duration_ms)
+
+    try:
+        import soundfile as sf
+
+        data, sr = sf.read(wav_path, dtype="float32")
+        if data.ndim > 1:
+            data = np.mean(data, axis=1, dtype=np.float32)
+        if data.size == 0 or sr <= 0:
+            return _build_contiguous_clip_timestamps(duration_ms)
+
+        frame_sec = 0.05  # 50 ms resolution
+        frame_len = max(1, int(sr * frame_sec))
+        n_frames = data.size // frame_len
+        if n_frames < 10:
+            return _build_contiguous_clip_timestamps(duration_ms)
+
+        frames = data[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_rms = np.sqrt(np.mean(frames ** 2, axis=1))
+        # Smooth over 250 ms (5 frames) to find real breath/phrase pauses rather than single-frame dips
+        kernel = np.ones(5, dtype=np.float32) / 5.0
+        smooth_rms = np.convolve(frame_rms, kernel, mode="same")
+
+        clips: List[float] = []
+        pos = 0.0
+        span_width = max(1.0, max_window_sec - min_window_sec)
+        while pos + 0.25 < duration_sec:
+            if duration_sec - pos <= max_window_sec:
+                clips.extend([round(pos, 2), duration_sec])
+                break
+
+            lo_idx = max(0, int((pos + min_window_sec) / frame_sec))
+            hi_idx = min(n_frames - 1, int(min(pos + max_window_sec, duration_sec - 0.5) / frame_sec))
+            if hi_idx <= lo_idx:
+                end = min(round(pos + max_window_sec, 2), duration_sec)
+                clips.extend([round(pos, 2), end])
+                pos = end
+                continue
+
+            window_rms = smooth_rms[lo_idx : hi_idx + 1]
+            scale = max(float(np.percentile(window_rms, 90)), 1e-4)
+            norm_rms = window_rms / scale
+            times = (np.arange(lo_idx, hi_idx + 1, dtype=np.float32) + 0.5) * frame_sec
+            target_t = pos + target_window_sec
+            # Small preference for staying near target_window_sec when multiple frames are equally silent
+            dist_penalty = 0.04 * (((times - target_t) / span_width) ** 2)
+            best_rel = int(np.argmin(norm_rms + dist_penalty))
+            cut_sec = round(float(times[best_rel]), 2)
+            cut_sec = max(round(pos + 1.0, 2), min(cut_sec, duration_sec))
+            clips.extend([round(pos, 2), cut_sec])
+            pos = cut_sec
+
+        return clips if len(clips) >= 2 else None
+    except Exception as exc:
+        logger.warning("Pause-aware chunking failed (%s); falling back to fixed 30s windows.", exc)
+        return _build_contiguous_clip_timestamps(duration_ms)
+
+
+def _detect_dominant_vocal_language(
+    model: Any,
+    wav_path: str,
+    *,
+    lock_threshold: float = 0.80,
+    job_id: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[float]]:
+    """
+    Probe the loudest vocal-active 10s slices (up to 30s total) with Whisper's
+    language detector. Returns (locked_language, probability) when confidence
+    meets *lock_threshold*, or (None, probability) to leave per-segment
+    multilingual detection enabled for genuinely mixed-language songs.
+    """
+    if not wav_path or not os.path.isfile(wav_path) or not hasattr(model, "detect_language"):
+        return None, None
+
+    try:
+        import soundfile as sf
+
+        data, sr = sf.read(wav_path, dtype="float32")
+        if data.ndim > 1:
+            data = np.mean(data, axis=1, dtype=np.float32)
+        if sr != 16000 or data.size < 16000:
+            return None, None
+
+        block_len = 10 * sr  # 10s slices
+        if data.size <= 3 * block_len:
+            sample = data.astype(np.float32, copy=False)
+        else:
+            n_blocks = data.size // block_len
+            blocks = [data[i * block_len : (i + 1) * block_len] for i in range(n_blocks)]
+            block_rms = [float(np.sqrt(np.mean(b ** 2))) for b in blocks]
+            top_indices = sorted(
+                sorted(range(n_blocks), key=lambda idx: block_rms[idx], reverse=True)[:3]
+            )
+            sample = np.concatenate([blocks[i] for i in top_indices]).astype(np.float32, copy=False)
+
+        lang, prob, _all_probs = model.detect_language(sample)
+        prob_val = float(prob)
+        locked = lang if (lang and prob_val >= lock_threshold) else None
+        _job_log(
+            job_id,
+            "stage=transcribe_lang_probe",
+            detected=lang or "unknown",
+            prob=f"{prob_val:.2f}",
+            locked=locked or "multilingual",
+        )
+        return locked, prob_val
+    except Exception as exc:
+        logger.warning("Vocal language probe failed (%s); keeping multilingual mode.", exc)
+        return None, None
+
+
 def _dedupe_hallucinated_words(words: List[dict], max_consecutive: int = 2, max_gap_sec: float = 1.5) -> List[dict]:
     """Filter out Whisper repetition loops (>max_consecutive identical tokens in a row)."""
     cleaned: List[dict] = []
@@ -1806,41 +1938,67 @@ def transcribe_audio_with_metadata(
 ) -> TextTranscriptionResult:
     """
     Transcribe audio to plain text lyrics using faster-whisper.
-    Isolates singing vocals first using the ONNX MDX-Net vocal separator when
-    enabled (falling back to the full mix if disabled, unavailable, or sparse),
-    uses `vad_filter=False` so Silero VAD cannot strip sung vocals, and enables
-    per-segment `multilingual=True` when no explicit language hint is provided.
+    Isolates and conditions singing vocals first using the ONNX MDX-Net vocal
+    separator when enabled (falling back to the full mix if disabled,
+    unavailable, or sparse), cuts Whisper windows at natural vocal pauses
+    instead of blind 30s boundaries, probes vocal-active slices to lock a
+    high-confidence dominant language (keeping per-segment multilingual mode
+    for genuinely mixed-language songs), and uses singing-safe decoding
+    (no 3-gram repetition ban, temperature fallback tuple).
     """
-    from app.vocal_separator import assess_vocal_presence, separate_vocals_to_wav
+    from app.vocal_separator import (
+        assess_vocal_presence,
+        prepare_vocals_for_transcription,
+        separate_vocals_to_wav,
+    )
 
     normalized_language = (language or "").strip().lower() or None
     multilingual = normalized_language is None
     model = _get_model()
 
-    def _run_pass(target_audio: str, *, vad_filter: bool, vocal_focus: bool) -> Tuple[List[str], Any]:
+    def _run_pass(target_audio: str, *, vad_filter: bool, vocal_focus: bool) -> Tuple[List[str], Any, bool]:
         duration_ms = _get_audio_duration_ms(target_audio) if not vad_filter else 0
-        clip_timestamps = _build_contiguous_clip_timestamps(duration_ms) if not vad_filter else None
+        clip_timestamps = (
+            _build_pause_aware_clip_timestamps(target_audio, duration_ms)
+            if not vad_filter
+            else None
+        )
+        pass_language = normalized_language
+        pass_multilingual = normalized_language is None
+        if pass_language is None:
+            probed_lang, _probed_prob = _detect_dominant_vocal_language(
+                model,
+                target_audio,
+                job_id=job_id,
+            )
+            if probed_lang:
+                pass_language = probed_lang
+                pass_multilingual = False
+
         _job_log(
             job_id,
             "stage=transcribe_text_start",
             vad_filter=vad_filter,
             vocal_focus=vocal_focus,
-            language_hint=normalized_language or "auto",
-            multilingual=multilingual,
+            language_hint=pass_language or "auto",
+            multilingual=pass_multilingual,
             windows=(len(clip_timestamps) // 2) if clip_timestamps else "auto",
         )
         transcribe_kwargs: Dict[str, Any] = {
             "beam_size": 5,
             "word_timestamps": False,
             "vad_filter": vad_filter,
-            "language": normalized_language,
-            "multilingual": multilingual,
+            "language": pass_language,
+            "multilingual": pass_multilingual,
             "language_detection_segments": 4,
             "language_detection_threshold": 0.6,
             "condition_on_previous_text": False,
-            "temperature": 0.0,
-            "repetition_penalty": 1.2,
-            "no_repeat_ngram_size": 3,
+            "temperature": (0.0, 0.2, 0.4),
+            "compression_ratio_threshold": 2.4,
+            "log_prob_threshold": -1.0,
+            "no_speech_threshold": 0.65,
+            "repetition_penalty": 1.0,
+            "no_repeat_ngram_size": 0,
         }
         if clip_timestamps is not None:
             transcribe_kwargs["clip_timestamps"] = clip_timestamps
@@ -1871,7 +2029,7 @@ def transcribe_audio_with_metadata(
                 skipped_low_conf=skipped_low_conf,
                 kept=len(lines),
             )
-        return lines, info
+        return lines, info, pass_multilingual
 
     started = time.monotonic()
     vocals_wav = separate_vocals_to_wav(
@@ -1899,21 +2057,35 @@ def transcribe_audio_with_metadata(
                 used_vocal_focus=True,
             )
 
-        text_lines, info = _run_pass(vocals_wav, vad_filter=False, vocal_focus=True)
+        conditioned_vocals_wav = prepare_vocals_for_transcription(
+            vocals_wav,
+            os.path.join(job_dir, "audio_vocals_cond.wav"),
+            job_id=job_id,
+        )
+        text_lines, info, used_multilingual = _run_pass(
+            conditioned_vocals_wav,
+            vad_filter=False,
+            vocal_focus=True,
+        )
         used_vocal_focus = True
         # Fallback: if separated vocals had energy yet yielded sparse text, retry on full mix WAV.
         if len(text_lines) < 3:
             _job_log(job_id, "stage=transcribe_text_retry", reason="sparse_vocal_sep", lines=len(text_lines))
             wav_path = _convert_to_wav(mp3_path, job_dir, job_id)
-            retry_lines, retry_info = _run_pass(wav_path, vad_filter=False, vocal_focus=False)
+            retry_lines, retry_info, retry_multilingual = _run_pass(
+                wav_path,
+                vad_filter=False,
+                vocal_focus=False,
+            )
             primary_words = sum(len(line.split()) for line in text_lines)
             retry_words = sum(len(line.split()) for line in retry_lines)
             if retry_words > primary_words:
                 text_lines, info = retry_lines, retry_info
+                used_multilingual = retry_multilingual
                 used_vocal_focus = False
     else:
         wav_path = _convert_to_wav(mp3_path, job_dir, job_id)
-        text_lines, info = _run_pass(wav_path, vad_filter=False, vocal_focus=False)
+        text_lines, info, used_multilingual = _run_pass(wav_path, vad_filter=False, vocal_focus=False)
         used_vocal_focus = False
 
     raw_line_count = len(text_lines)
@@ -1946,7 +2118,7 @@ def transcribe_audio_with_metadata(
         "stage=transcribe_text_done",
         language=detected_language,
         language_prob=f"{language_probability:.2f}" if language_probability is not None else "n/a",
-        multilingual=multilingual,
+        multilingual=used_multilingual,
         vocal_focus=used_vocal_focus,
         lines=len(text_lines) if final_text else 0,
         elapsed=f"{elapsed:.1f}s",
@@ -1955,7 +2127,7 @@ def transcribe_audio_with_metadata(
         text=final_text,
         detected_language=detected_language if final_text else None,
         language_probability=language_probability if final_text else None,
-        multilingual=multilingual,
+        multilingual=used_multilingual,
         used_vocal_focus=used_vocal_focus,
     )
 

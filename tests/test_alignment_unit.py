@@ -297,8 +297,9 @@ def test_transcribe_audio_with_metadata_uses_neural_vocal_sep_multilingual_and_g
     assert kwargs["multilingual"] is True
     assert kwargs["language_detection_segments"] == 4
     assert kwargs["condition_on_previous_text"] is False
-    assert kwargs["repetition_penalty"] == 1.2
-    assert kwargs["no_repeat_ngram_size"] == 3
+    assert kwargs["temperature"] == (0.0, 0.2, 0.4)
+    assert kwargs["repetition_penalty"] == 1.0
+    assert kwargs["no_repeat_ngram_size"] == 0
     assert kwargs["vad_filter"] is False
     assert kwargs["clip_timestamps"] == [0.0, 30.0, 30.0, 60.0, 60.0, 90.0]
     assert result.text == "Je marche dans la nuit\nChaque sourire et sabotage\nHold me closer now"
@@ -470,6 +471,117 @@ def test_filter_whisper_phantom_lines_strips_castingwords_and_thank_you_loops():
     # Real lyrics must stay intact:
     real = ["Oh, oh, oh", "Fuck all the haters", "The hypocrites and liars"]
     assert alignment._filter_whisper_phantom_lines(real) == real
+
+
+def test_prepare_vocals_for_transcription_lifts_quiet_singing_and_keeps_silence_quiet(tmp_path):
+    import numpy as np
+    import soundfile as sf
+    import app.vocal_separator as vocal_separator
+
+    sr = 16000
+    t = np.arange(sr * 3, dtype=np.float32) / sr
+    # 1s silence + 1s quiet 440Hz vocal + 1s louder 440Hz vocal
+    audio = np.zeros(sr * 3, dtype=np.float32)
+    audio[sr : 2 * sr] = 0.03 * np.sin(2 * np.pi * 440.0 * t[:sr])
+    audio[2 * sr : 3 * sr] = 0.25 * np.sin(2 * np.pi * 440.0 * t[:sr])
+
+    in_wav = str(tmp_path / "raw_vocals.wav")
+    out_wav = str(tmp_path / "cond_vocals.wav")
+    sf.write(in_wav, audio, sr, subtype="PCM_16")
+
+    result_path = vocal_separator.prepare_vocals_for_transcription(in_wav, out_wav)
+    assert result_path == out_wav
+
+    cond, out_sr = sf.read(out_wav, dtype="float32")
+    assert out_sr == sr
+    silence_rms = float(np.sqrt(np.mean(cond[: int(0.8 * sr)] ** 2)))
+    quiet_rms_in = float(np.sqrt(np.mean(audio[int(1.2 * sr) : int(1.8 * sr)] ** 2)))
+    quiet_rms_out = float(np.sqrt(np.mean(cond[int(1.2 * sr) : int(1.8 * sr)] ** 2)))
+    peak_out = float(np.max(np.abs(cond)))
+
+    assert silence_rms < 0.005
+    assert quiet_rms_out > quiet_rms_in * 2.5
+    assert 0.85 <= peak_out <= 0.95
+
+
+def test_build_pause_aware_clip_timestamps_cuts_at_vocal_pause(tmp_path):
+    import numpy as np
+    import soundfile as sf
+
+    sr = 16000
+    duration_sec = 45
+    t = np.arange(sr * duration_sec, dtype=np.float32) / sr
+    # Continuous singing across 0..45s EXCEPT a clear 1.5s vocal pause at 21.0s..22.5s
+    audio = 0.2 * np.sin(2 * np.pi * 330.0 * t)
+    audio[int(21.0 * sr) : int(22.5 * sr)] = 0.0
+
+    wav_path = str(tmp_path / "vocals_45s.wav")
+    sf.write(wav_path, audio, sr, subtype="PCM_16")
+
+    clips = alignment._build_pause_aware_clip_timestamps(wav_path, duration_sec * 1000)
+    assert clips is not None
+    assert len(clips) == 4
+    assert clips[0] == 0.0
+    assert 20.8 <= clips[1] <= 22.7
+    assert clips[2] == clips[1]
+    assert clips[3] == 45.0
+
+
+def test_transcribe_audio_locks_high_confidence_language_and_keeps_ambiguous_multilingual(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    import numpy as np
+    import soundfile as sf
+    import app.vocal_separator as vocal_separator
+
+    sr = 16000
+    t = np.arange(sr * 40, dtype=np.float32) / sr
+    # 10s silent intro + 30s active singing so language probe picks vocal-active blocks
+    audio = np.zeros(sr * 40, dtype=np.float32)
+    audio[10 * sr :] = 0.2 * np.sin(2 * np.pi * 300.0 * t[10 * sr :])
+    sep_path = str(tmp_path / "audio_vocals_sep.wav")
+    sf.write(sep_path, audio, sr, subtype="PCM_16")
+
+    calls = []
+    probe_samples = []
+
+    class _ProbingModel:
+        def __init__(self, prob):
+            self._prob = prob
+
+        def detect_language(self, sample):
+            probe_samples.append(sample)
+            return "de", self._prob, [("de", self._prob), ("en", 1.0 - self._prob)]
+
+        def transcribe(self, audio_path, **kwargs):
+            calls.append((audio_path, kwargs))
+            return [
+                SimpleNamespace(text="Ich geh durch die Nacht"),
+                SimpleNamespace(text="Und die Stadt schläft nicht"),
+                SimpleNamespace(text="Bis der Morgen bricht"),
+            ], SimpleNamespace(language=kwargs["language"] or "de", language_probability=self._prob)
+
+    monkeypatch.setattr(vocal_separator, "separate_vocals_to_wav", lambda *a, **kw: sep_path)
+    monkeypatch.setattr(vocal_separator, "assess_vocal_presence", lambda _p: (True, 0.14, 0.70))
+    monkeypatch.setattr(alignment, "_get_audio_duration_ms", lambda _p: 40_000)
+
+    # Case 1: High confidence (0.94) -> language locked to 'de', multilingual=False
+    monkeypatch.setattr(alignment, "_get_model", lambda: _ProbingModel(0.94))
+    res_locked = alignment.transcribe_audio_with_metadata("song.mp3", str(tmp_path))
+    assert len(probe_samples) == 1
+    # Probed sample must have picked the 3 vocal-active blocks (30s) and skipped the 10s silent intro
+    assert float(np.sqrt(np.mean(probe_samples[0] ** 2))) > 0.1
+    assert calls[-1][1]["language"] == "de"
+    assert calls[-1][1]["multilingual"] is False
+    assert res_locked.detected_language == "de"
+    assert res_locked.multilingual is False
+
+    # Case 2: Low confidence (0.55, bilingual) -> language stays None, multilingual=True
+    monkeypatch.setattr(alignment, "_get_model", lambda: _ProbingModel(0.55))
+    res_multi = alignment.transcribe_audio_with_metadata("song.mp3", str(tmp_path))
+    assert calls[-1][1]["language"] is None
+    assert calls[-1][1]["multilingual"] is True
+    assert res_multi.multilingual is True
+
 
 
 
