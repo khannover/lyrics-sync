@@ -5,9 +5,10 @@ POST a real MP3 + lyrics.txt to a running lyrics-sync service and validate outpu
 Env:
   LYRICS_SYNC_BASE_URL  default http://127.0.0.1:8005
   LIVE_SYNC_MP3         path to .mp3
-  LIVE_SYNC_LYRICS      path to .txt (or set LIVE_SYNC_TRACK_ID + BANCAMP_DB)
-  LIVE_SYNC_TRACK_ID    bancamp track UUID (loads mp3 + lyrics from dev DB)
-  BANCAMP_DB            default /mnt/c/projects/bancamp/backend/data/bancamp.db
+  LIVE_SYNC_LYRICS      path to .txt (or set LIVE_SYNC_TRACK_ID + LIVE_SYNC_DB + LIVE_SYNC_MUSIC_DIR)
+  LIVE_SYNC_TRACK_ID    track UUID (loads mp3 + lyrics from SQLite DB)
+  LIVE_SYNC_DB          path to SQLite tracks DB (required with LIVE_SYNC_TRACK_ID)
+  LIVE_SYNC_MUSIC_DIR   directory containing <track_id>.mp3 (defaults to <LIVE_SYNC_DB dir>/music)
   ALLOW_FALLBACK        if 1, accept quality=fallback
 
 Exit 0 when quality gates pass; 2 on gate failure; 1 on setup/HTTP errors.
@@ -33,7 +34,7 @@ sys.path.insert(0, str(ROOT))
 from tests.sync_quality import evaluate_sync_report  # noqa: E402
 
 
-def _load_bancamp_fixture(track_id: str, db_path: Path) -> tuple[Path, Path, str]:
+def _load_db_fixture(track_id: str, db_path: Path, music_dir: Path) -> tuple[Path, Path, str]:
     conn = sqlite3.connect(str(db_path))
     try:
         row = conn.execute(
@@ -43,7 +44,7 @@ def _load_bancamp_fixture(track_id: str, db_path: Path) -> tuple[Path, Path, str
         if not row:
             raise SystemExit(f"track not found or not approved: {track_id}")
         _id, title, lyrics = row
-        mp3 = Path(f"/mnt/c/projects/bancamp/backend/data/music/{_id}.mp3")
+        mp3 = music_dir / f"{_id}.mp3"
         if not mp3.is_file():
             raise SystemExit(f"mp3 missing: {mp3}")
         if not (lyrics or "").strip():
@@ -87,13 +88,13 @@ def main() -> int:
 
     track_id = os.environ.get("LIVE_SYNC_TRACK_ID", "").strip()
     if track_id:
-        db = Path(
-            os.environ.get(
-                "BANCAMP_DB",
-                "/mnt/c/projects/bancamp/backend/data/bancamp.db",
-            )
-        )
-        mp3_path, lyrics_path, label = _load_bancamp_fixture(track_id, db)
+        db_env = os.environ.get("LIVE_SYNC_DB", "").strip()
+        if not db_env:
+            print("Set LIVE_SYNC_DB when using LIVE_SYNC_TRACK_ID", file=sys.stderr)
+            return 1
+        db = Path(db_env)
+        music_dir = Path(os.environ.get("LIVE_SYNC_MUSIC_DIR", "").strip() or (db.parent / "music"))
+        mp3_path, lyrics_path, label = _load_db_fixture(track_id, db, music_dir)
     else:
         mp3_env = os.environ.get("LIVE_SYNC_MP3", "").strip()
         lyr_env = os.environ.get("LIVE_SYNC_LYRICS", "").strip()

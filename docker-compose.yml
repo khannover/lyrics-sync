@@ -85,5 +85,5 @@ volumes:
 networks:
   default:
   shared_net:
-    name: bancamp-net
+    name: ${SHARED_DOCKER_NETWORK:-shared_net}
     external: true

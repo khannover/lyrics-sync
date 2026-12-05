@@ -73,7 +73,7 @@ def evaluate_sync_report(
     min_whisper_words: int = 5,
     min_lrc_lines: int = 3,
 ) -> SyncQualityVerdict:
-    """Apply product-quality gates aligned with bancamp lyrics_sync_quality."""
+    """Apply product-quality gates for lyrics sync output."""
     issues: List[str] = []
     quality = str(report.get("quality") or "unknown")
     warnings = list(report.get("warnings") or [])

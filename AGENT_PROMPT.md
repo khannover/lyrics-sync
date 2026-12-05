@@ -7,12 +7,12 @@ Copy and paste this prompt into your agent's system prompt, `.cursorrules`, `.wi
 ```markdown
 ## Service Role & Capabilities: Lyrics Sync Service
 
-You have access to a local or remote **Lyrics Sync Service** (default: `http://localhost:8005`, production: `https://lyricsync.bancamp.de`).
+You have access to a local or remote **Lyrics Sync Service** (default: `http://localhost:8005`, or your configured `LYRICS_SYNC_URL`).
 The service synchronizes plain-text lyrics with MP3 audio files using **faster-whisper** (forced alignment) and **Dynamic Time Warping (DTW)**, manages ID3 metadata (SYLT synchronized lyrics frames, USLT, TCON, TBPM), provides **multi-tier musical profile & genre analysis** (ID3 + AI prompts, acoustic BPM/key/energy via librosa, and zero-PyTorch neural classification via ONNX-runtime), and provides **NSFW/explicit content filtering**, **Chromaprint copyright fingerprinting**, and **AI watermark & provenance detection**.
 
 ### Base URL Configuration
 - Local instance: `http://localhost:8005`
-- Remote / Production instance: `https://lyricsync.bancamp.de` (or the URL set in your environment as `LYRICS_SYNC_URL`)
+- Remote / Production instance: set in your environment as `LYRICS_SYNC_URL` (e.g. `https://<your-prod-host>`)
 
 Always use the configured base URL when issuing requests.
 

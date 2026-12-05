@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-URL="${DEPLOY_WEBHOOK_URL:-https://lyricsync.bancamp.de}"
+URL="${DEPLOY_WEBHOOK_URL:-http://localhost:8005}"
 SECRET="${DEPLOY_WEBHOOK_SECRET:-}"
 BASE="${URL%/}"
 

@@ -1,15 +1,16 @@
 <#
 .SYNOPSIS
-Send an HMAC-SHA256 signed deploy signal to lyricsync.bancamp.de/_deploy
+Send an HMAC-SHA256 signed deploy signal to <DEPLOY_WEBHOOK_URL>/_deploy
 or inspect the last deploy status.
 
 .EXAMPLE
+$env:DEPLOY_WEBHOOK_URL = "https://your-host.example.com"
 $env:DEPLOY_WEBHOOK_SECRET = "your-long-secret"
 .\scripts\trigger_deploy.ps1
 .\scripts\trigger_deploy.ps1 -Status
 #>
 param(
-    [string]$Url = $(if ($env:DEPLOY_WEBHOOK_URL) { $env:DEPLOY_WEBHOOK_URL } else { "https://lyricsync.bancamp.de" }),
+    [string]$Url = $(if ($env:DEPLOY_WEBHOOK_URL) { $env:DEPLOY_WEBHOOK_URL } else { "http://localhost:8005" }),
     [string]$Secret = $env:DEPLOY_WEBHOOK_SECRET,
     [switch]$Status
 )

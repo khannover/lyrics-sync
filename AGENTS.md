@@ -100,13 +100,13 @@ Pause. Check Groundwire state. Ask one sharp question instead of guessing. Prefe
 
 - **Project:** lyrics-sync
 - **Phase:** bot mitigation hardened
-- **Prod:** https://lyricsync.bancamp.de (nginx :8005)
+- **Prod:** configured prod host (nginx :8005)
 - **Last action:** Groundwire hardened: session brief hook, verify cmd, gitignore enforcement
 - **Deploy:** Tarpit changes not yet deployed to prod
 
 **Open threads:**
 
-- [open] Deploy tarpit/nginx changes to prod (`docker compose up -d --build` on lyricsync.bancamp.de)
+- [open] Deploy tarpit/nginx changes to prod (`docker compose up -d --build`)
 - [open] Confirm tarpit logs show `caught`/`released` lines after deploy (`docker compose logs -f tarpit`)
 
 **Recent evidence:**
@@ -145,7 +145,7 @@ Full policy: `~/.grok/groundwire/shield-policy.md`
 ### Stack & deploy
 
 - FastAPI + faster-whisper + nginx reverse proxy + tarpit sidecar
-- Public entry: nginx on port **8005** → prod at **lyricsync.bancamp.de**
+- Public entry: nginx on port **8005**
 - Deploy: `docker compose up -d --build` from repo root
 - Watch tarpit: `docker compose logs -f tarpit`
 

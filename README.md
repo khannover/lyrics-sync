@@ -97,7 +97,7 @@ export DEPLOY_WEBHOOK_SECRET="<your-secret>"
 ./scripts/trigger_deploy.sh
 ./scripts/trigger_deploy.sh --status
 ```
-To trigger from GitHub, add a repository webhook pointing to `https://lyricsync.bancamp.de/_deploy` with Content-Type `application/json`, the same secret, and events **Releases** and/or **Pushes** (then publish a Release or push a `deploy-*` tag).
+To trigger from GitHub, add a repository webhook pointing to `https://<your-domain>/_deploy` with Content-Type `application/json`, the same secret, and events **Releases** and/or **Pushes** (then publish a Release or push a `deploy-*` tag).
 
 ---
 
