@@ -54,7 +54,10 @@ Docker Compose orchestrates three services:
 | `GEMINI_RESCUE_MODEL` | `gemini-3.8-flash` | Gemini model used for low-confidence vocal clip rescue (`thinkingLevel: low` on Gemini 3+) |
 | `GEMINI_MAX_RESCUES_PER_TRACK` | `4` | Max low-confidence spans rescued per track to protect free-tier RPD |
 | `ENABLE_GEMINI_AUDIO_RESCUE` | `true` | Kill-switch (`false`) to disable Gemini audio rescue |
-| `OLLAMA_URL` | *(unset)* | Optional Ollama base URL for fail-open LLM lyric proofreading |
+| `HETZNER_INFERENCE_TOKEN` | *(unset)* | Optional Hetzner Inference API token (or `LYRICS_LLM_API_KEY`) for OpenAI-compatible lyric proofreading |
+| `LYRICS_LLM_BASE_URL` | `https://inference.hetzner.com/v1` | Base URL for OpenAI-compatible lyric proofreading endpoint |
+| `LYRICS_LLM_MODEL` | `zai-org/GLM-5.3-Flash` | Model ID for OpenAI-compatible lyric proofreading |
+| `OLLAMA_URL` | *(unset)* | Optional Ollama base URL for fail-open LLM lyric proofreading (also fallback if Hetzner/OpenAI fails) |
 | `OLLAMA_MODEL` | `gemma4:31b-cloud` | Ollama model used when `OLLAMA_URL` is set |
 | `ENABLE_LYRICS_LLM_POLISH` | `true` | Kill-switch (`false`) to disable Ollama lyric polishing |
 

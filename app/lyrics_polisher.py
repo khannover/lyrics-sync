@@ -1,12 +1,16 @@
 """
-Optional Ollama LLM post-processor for Whisper-transcribed song lyrics.
+Optional LLM post-processor for Whisper-transcribed song lyrics.
 
-Designed to be strictly opt-in and fail-open:
-- Disabled automatically when OLLAMA_URL is unset or ENABLE_LYRICS_LLM_POLISH=false.
-- Uses a short connect timeout (3s) so servers without Ollama never stall.
-- Enforces strict similarity, word-count, and refusal guardrails so the LLM can
-  only repair ASR mishearings / chorus consistency and can never rewrite,
-  translate, censor, or truncate the lyrics.
+Supports two backends (strictly opt-in and fail-open):
+1. OpenAI-compatible API (default: Hetzner Inference API at
+   `https://inference.hetzner.com/v1`, model `zai-org/GLM-5.3-Flash`) when
+   `HETZNER_INFERENCE_TOKEN` or `LYRICS_LLM_API_KEY` is set.
+2. Ollama (`/api/chat`) when `OLLAMA_URL` is set (also used as fallback if the
+   OpenAI-compatible backend hits a cap/error and `OLLAMA_URL` is configured).
+
+Enforces strict similarity, word-count, and refusal guardrails so the LLM can
+only repair ASR mishearings / chorus consistency and can never rewrite,
+translate, censor, or truncate the lyrics.
 """
 
 from __future__ import annotations
@@ -24,6 +28,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_OLLAMA_MODEL = "gemma4:31b-cloud"
 DEFAULT_OLLAMA_TIMEOUT = 30.0
+DEFAULT_OPENAI_BASE_URL = "https://inference.hetzner.com/v1"
+DEFAULT_OPENAI_MODEL = "zai-org/GLM-5.3-Flash"
+DEFAULT_OPENAI_TIMEOUT = 30.0
 CONNECT_TIMEOUT_SECONDS = 3.0
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
@@ -56,13 +63,43 @@ _SYSTEM_PROMPT = (
 )
 
 
-def is_llm_polish_enabled() -> bool:
-    """Return True only when OLLAMA_URL is configured and polishing is not explicitly disabled."""
-    url = os.environ.get("OLLAMA_URL", "").strip()
-    if not url:
-        return False
+def _is_polish_flag_enabled() -> bool:
     flag = os.environ.get("ENABLE_LYRICS_LLM_POLISH", "true").strip().lower()
     return flag not in ("0", "false", "no", "off")
+
+
+def _get_openai_compat_config() -> Optional[Tuple[str, str, str, float]]:
+    api_key = (
+        os.environ.get("LYRICS_LLM_API_KEY", "").strip()
+        or os.environ.get("HETZNER_INFERENCE_TOKEN", "").strip()
+    )
+    if not api_key:
+        return None
+    base_url = (
+        os.environ.get("LYRICS_LLM_BASE_URL", DEFAULT_OPENAI_BASE_URL).strip().rstrip("/")
+        or DEFAULT_OPENAI_BASE_URL
+    )
+    model = (
+        os.environ.get("LYRICS_LLM_MODEL", DEFAULT_OPENAI_MODEL).strip()
+        or DEFAULT_OPENAI_MODEL
+    )
+    try:
+        timeout = float(
+            os.environ.get("LYRICS_LLM_TIMEOUT_SECONDS", str(DEFAULT_OPENAI_TIMEOUT))
+        )
+    except ValueError:
+        timeout = DEFAULT_OPENAI_TIMEOUT
+    timeout = max(5.0, min(timeout, 120.0))
+    return api_key, base_url, model, timeout
+
+
+def is_llm_polish_enabled() -> bool:
+    """Return True when an LLM backend (Hetzner/OpenAI-compat or Ollama) is configured and enabled."""
+    if not _is_polish_flag_enabled():
+        return False
+    if _get_openai_compat_config() is not None:
+        return True
+    return bool(os.environ.get("OLLAMA_URL", "").strip())
 
 
 def _get_ollama_config() -> Tuple[str, str, float]:
@@ -118,6 +155,75 @@ def _validate_polished_lyrics(original: str, candidate: str) -> Tuple[bool, str]
     return True, f"ok(sim={similarity:.2f},ratio={word_ratio:.2f})"
 
 
+def _call_openai_compat(
+    raw_lyrics: str,
+    user_prompt: str,
+    *,
+    job_id: Optional[str] = None,
+) -> Optional[str]:
+    cfg = _get_openai_compat_config()
+    if cfg is None:
+        return None
+    api_key, base_url, model_name, timeout_sec = cfg
+    endpoint = f"{base_url}/chat/completions"
+    payload = {
+        "model": model_name,
+        "temperature": 0.1,
+        "top_p": 0.9,
+        "messages": [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    started = time.monotonic()
+    try:
+        timeout = httpx.Timeout(timeout=timeout_sec, connect=CONNECT_TIMEOUT_SECONDS)
+        with httpx.Client(timeout=timeout) as client:
+            response = client.post(endpoint, headers=headers, json=payload)
+            response.raise_for_status()
+            data = response.json()
+
+        choices = data.get("choices") or []
+        first_msg = (choices[0].get("message") or {}) if choices and isinstance(choices[0], dict) else {}
+        raw_content = first_msg.get("content") or ""
+        candidate = _clean_llm_output(raw_content)
+        valid, reason = _validate_polished_lyrics(raw_lyrics, candidate)
+        elapsed = time.monotonic() - started
+
+        if not valid:
+            logger.warning(
+                "[sync] job=%s stage=lyrics_polish_rejected backend=openai_compat model=%s reason=%s elapsed=%.1fs",
+                job_id or "-",
+                model_name,
+                reason,
+                elapsed,
+            )
+            return None
+
+        logger.info(
+            "[sync] job=%s stage=lyrics_polish_done backend=openai_compat model=%s status=%s elapsed=%.1fs",
+            job_id or "-",
+            model_name,
+            reason,
+            elapsed,
+        )
+        return candidate
+    except Exception as exc:
+        elapsed = time.monotonic() - started
+        logger.warning(
+            "[sync] job=%s stage=lyrics_polish_skipped backend=openai_compat model=%s error=%s elapsed=%.1fs",
+            job_id or "-",
+            model_name,
+            exc,
+            elapsed,
+        )
+        return None
+
+
 def polish_transcribed_lyrics(
     raw_lyrics: str,
     *,
@@ -125,7 +231,8 @@ def polish_transcribed_lyrics(
     job_id: Optional[str] = None,
 ) -> Tuple[str, bool]:
     """
-    Optionally polish Whisper-transcribed lyrics via Ollama.
+    Optionally polish Whisper-transcribed lyrics via Hetzner/OpenAI-compatible API
+    or Ollama.
 
     Always fails open: returns `(raw_lyrics, False)` whenever disabled,
     unreachable, timed out, or rejected by safety guardrails.
@@ -137,10 +244,19 @@ def polish_transcribed_lyrics(
     if len(_WORD_RE.findall(raw_lyrics)) < 4:
         return raw_lyrics, False
 
-    base_url, model_name, timeout_sec = _get_ollama_config()
-    endpoint = f"{base_url}/api/chat"
     lang_hint = f"Detected language: {detected_language}\n" if detected_language else ""
     user_prompt = f"{lang_hint}Raw Whisper lyrics:\n{raw_lyrics}"
+
+    if _get_openai_compat_config() is not None:
+        polished = _call_openai_compat(raw_lyrics, user_prompt, job_id=job_id)
+        if polished is not None:
+            return polished, True
+
+    base_url, model_name, timeout_sec = _get_ollama_config()
+    if not base_url:
+        return raw_lyrics, False
+
+    endpoint = f"{base_url}/api/chat"
 
     payload = {
         "model": model_name,
@@ -171,7 +287,7 @@ def polish_transcribed_lyrics(
 
         if not valid:
             logger.warning(
-                "[sync] job=%s stage=lyrics_polish_rejected model=%s reason=%s elapsed=%.1fs",
+                "[sync] job=%s stage=lyrics_polish_rejected backend=ollama model=%s reason=%s elapsed=%.1fs",
                 job_id or "-",
                 model_name,
                 reason,
@@ -180,7 +296,7 @@ def polish_transcribed_lyrics(
             return raw_lyrics, False
 
         logger.info(
-            "[sync] job=%s stage=lyrics_polish_done model=%s status=%s elapsed=%.1fs",
+            "[sync] job=%s stage=lyrics_polish_done backend=ollama model=%s status=%s elapsed=%.1fs",
             job_id or "-",
             model_name,
             reason,
@@ -190,7 +306,7 @@ def polish_transcribed_lyrics(
     except Exception as exc:
         elapsed = time.monotonic() - started
         logger.warning(
-            "[sync] job=%s stage=lyrics_polish_skipped model=%s error=%s elapsed=%.1fs",
+            "[sync] job=%s stage=lyrics_polish_skipped backend=ollama model=%s error=%s elapsed=%.1fs",
             job_id or "-",
             model_name,
             exc,
