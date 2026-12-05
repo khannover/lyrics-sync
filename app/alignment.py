@@ -58,20 +58,33 @@ _WHISPER_PHANTOM_LINE_RE = re.compile(
     r".*amara\.org.*|"
     r"you|bye(?:-?bye)?|"
     r"music|musique|générique|untertitel.*|"
+    r"\[(?:music|musique|singing|instrumental|applause|laughter)\]|"
+    r"\((?:music|musique|singing|instrumental|applause|laughter)\)|"
+    r"[♪♫]+|"
     r"vielen\s+dank\s+für'?s\s+zuschauen.*"
     r")[\s.!?…]*$",
     re.IGNORECASE,
 )
 
+_MUSIC_NOTE_SYMBOLS_RE = re.compile(r"[♪♫]+")
+
 
 def _filter_whisper_phantom_lines(lines: List[str]) -> List[str]:
     """
     Strip classic Whisper subtitle/outro hallucinations (e.g. 'Thank you.',
-    'Transcription by CastingWords', 'Thanks for watching') and collapse
-    cross-window repetition loops produced when contiguous 30s windows run on
-    quiet instrumental bleed.
+    'Transcription by CastingWords', 'Thanks for watching', '[Music]', '♪') and
+    collapse cross-window repetition loops produced when contiguous 30s windows
+    run on quiet instrumental bleed.
     """
-    cleaned = [line for line in lines if not _WHISPER_PHANTOM_LINE_RE.match(line.strip())]
+    cleaned: List[str] = []
+    for raw_line in lines:
+        stripped = raw_line.strip()
+        if not stripped or _WHISPER_PHANTOM_LINE_RE.match(stripped):
+            continue
+        stripped = _MUSIC_NOTE_SYMBOLS_RE.sub("", stripped).strip()
+        if not stripped or _WHISPER_PHANTOM_LINE_RE.match(stripped):
+            continue
+        cleaned.append(stripped)
     if not cleaned:
         return []
     # Cross-window silence-loop guard: e.g. 6 windows all emitting the same 1-2 short tokens.
@@ -158,6 +171,8 @@ class TextTranscriptionResult:
     multilingual: bool = True
     used_vocal_focus: bool = False
     llm_polished: bool = False
+    transcription_backend: str = "local"
+    gemini_rescued_spans: int = 0
 
 
 MODEL_SIZE = os.environ.get("MODEL_SIZE", "base")
@@ -1947,6 +1962,8 @@ def transcribe_audio_with_metadata(
     for genuinely mixed-language songs), and uses singing-safe decoding
     (no 3-gram repetition ban, temperature fallback tuple).
     """
+    from app.gemini_audio_rescue import LowConfidenceSpan, rescue_low_confidence_spans
+    from app.groq_transcriber import transcribe_with_groq
     from app.vocal_separator import (
         assess_vocal_presence,
         prepare_vocals_for_transcription,
@@ -1955,56 +1972,78 @@ def transcribe_audio_with_metadata(
 
     normalized_language = (language or "").strip().lower() or None
     multilingual = normalized_language is None
-    model = _get_model()
+    local_model = None
 
-    def _run_pass(target_audio: str, *, vad_filter: bool, vocal_focus: bool) -> Tuple[List[str], Any, bool]:
-        duration_ms = _get_audio_duration_ms(target_audio) if not vad_filter else 0
-        clip_timestamps = (
-            _build_pause_aware_clip_timestamps(target_audio, duration_ms)
-            if not vad_filter
-            else None
-        )
+    def _run_pass(
+        target_audio: str, *, vad_filter: bool, vocal_focus: bool
+    ) -> Tuple[List[str], Any, bool, str, int]:
+        nonlocal local_model
+        backend = "local"
         pass_language = normalized_language
         pass_multilingual = normalized_language is None
-        if pass_language is None:
-            probed_lang, _probed_prob = _detect_dominant_vocal_language(
-                model,
-                target_audio,
-                job_id=job_id,
-            )
-            if probed_lang:
-                pass_language = probed_lang
-                pass_multilingual = False
+        segments = None
+        info = None
 
-        _job_log(
-            job_id,
-            "stage=transcribe_text_start",
-            vad_filter=vad_filter,
-            vocal_focus=vocal_focus,
-            language_hint=pass_language or "auto",
-            multilingual=pass_multilingual,
-            windows=(len(clip_timestamps) // 2) if clip_timestamps else "auto",
+        groq_result = transcribe_with_groq(
+            target_audio,
+            language=normalized_language,
+            job_id=job_id,
         )
-        transcribe_kwargs: Dict[str, Any] = {
-            "beam_size": 5,
-            "word_timestamps": False,
-            "vad_filter": vad_filter,
-            "language": pass_language,
-            "multilingual": pass_multilingual,
-            "language_detection_segments": 4,
-            "language_detection_threshold": 0.6,
-            "condition_on_previous_text": False,
-            "temperature": (0.0, 0.2, 0.4),
-            "compression_ratio_threshold": 2.4,
-            "log_prob_threshold": -1.0,
-            "no_speech_threshold": 0.65,
-            "repetition_penalty": 1.0,
-            "no_repeat_ngram_size": 0,
-        }
-        if clip_timestamps is not None:
-            transcribe_kwargs["clip_timestamps"] = clip_timestamps
-        segments, info = model.transcribe(target_audio, **transcribe_kwargs)
-        lines: List[str] = []
+        if groq_result is not None:
+            segments, info = groq_result
+            backend = "groq"
+            pass_multilingual = normalized_language is None and not getattr(info, "language", None)
+        else:
+            if local_model is None:
+                local_model = _get_model()
+            duration_ms = _get_audio_duration_ms(target_audio) if not vad_filter else 0
+            clip_timestamps = (
+                _build_pause_aware_clip_timestamps(target_audio, duration_ms)
+                if not vad_filter
+                else None
+            )
+            if pass_language is None:
+                probed_lang, _probed_prob = _detect_dominant_vocal_language(
+                    local_model,
+                    target_audio,
+                    job_id=job_id,
+                )
+                if probed_lang:
+                    pass_language = probed_lang
+                    pass_multilingual = False
+
+            _job_log(
+                job_id,
+                "stage=transcribe_text_start",
+                backend=backend,
+                vad_filter=vad_filter,
+                vocal_focus=vocal_focus,
+                language_hint=pass_language or "auto",
+                multilingual=pass_multilingual,
+                windows=(len(clip_timestamps) // 2) if clip_timestamps else "auto",
+            )
+            transcribe_kwargs: Dict[str, Any] = {
+                "beam_size": 5,
+                "word_timestamps": False,
+                "vad_filter": vad_filter,
+                "language": pass_language,
+                "multilingual": pass_multilingual,
+                "language_detection_segments": 4,
+                "language_detection_threshold": 0.6,
+                "condition_on_previous_text": False,
+                "temperature": (0.0, 0.2, 0.4),
+                "compression_ratio_threshold": 2.4,
+                "log_prob_threshold": -1.0,
+                "no_speech_threshold": 0.65,
+                "repetition_penalty": 1.0,
+                "no_repeat_ngram_size": 0,
+            }
+            if clip_timestamps is not None:
+                transcribe_kwargs["clip_timestamps"] = clip_timestamps
+            segments, info = local_model.transcribe(target_audio, **transcribe_kwargs)
+
+        slots: List[Tuple[str, Any]] = []
+        rescue_candidates: List[LowConfidenceSpan] = []
         skipped_low_conf = 0
         for segment in segments:
             line = segment.text.strip()
@@ -2016,21 +2055,64 @@ def transcribe_audio_with_metadata(
             if no_speech is not None and float(no_speech) >= 0.70:
                 skipped_low_conf += 1
                 continue
-            if avg_logprob is not None and float(avg_logprob) < -1.25:
+            is_low_logprob = avg_logprob is not None and float(avg_logprob) < -1.25
+            is_high_comp = comp_ratio is not None and float(comp_ratio) > 2.4
+            if is_low_logprob or is_high_comp:
                 skipped_low_conf += 1
+                seg_start = float(getattr(segment, "start", 0.0) or 0.0)
+                seg_end = float(getattr(segment, "end", seg_start) or seg_start)
+                if seg_end > seg_start:
+                    span_id = len(slots)
+                    slots.append(("rescue", span_id))
+                    rescue_candidates.append(
+                        LowConfidenceSpan(
+                            span_id=span_id,
+                            start=seg_start,
+                            end=seg_end,
+                            draft_text=line,
+                            avg_logprob=float(avg_logprob) if avg_logprob is not None else None,
+                        )
+                    )
                 continue
-            if comp_ratio is not None and float(comp_ratio) > 2.4:
-                skipped_low_conf += 1
-                continue
-            lines.append(line)
+            slots.append(("line", line))
+
+        rescued_map: Dict[int, str] = {}
+        if rescue_candidates:
+            for span in rescue_candidates:
+                for back_idx in range(span.span_id - 1, -1, -1):
+                    if slots[back_idx][0] == "line":
+                        span.prev_line = slots[back_idx][1]
+                        break
+                for fwd_idx in range(span.span_id + 1, len(slots)):
+                    if slots[fwd_idx][0] == "line":
+                        span.next_line = slots[fwd_idx][1]
+                        break
+            rescued_map = rescue_low_confidence_spans(
+                target_audio,
+                rescue_candidates,
+                detected_language=getattr(info, "language", None) or pass_language,
+                job_id=job_id,
+            )
+
+        lines: List[str] = []
+        for kind, value in slots:
+            if kind == "line":
+                lines.append(value)
+            elif kind == "rescue" and value in rescued_map:
+                lines.extend(
+                    ln.strip() for ln in rescued_map[value].splitlines() if ln.strip()
+                )
+
         if skipped_low_conf:
             _job_log(
                 job_id,
                 "stage=transcribe_text_filtered",
+                backend=backend,
                 skipped_low_conf=skipped_low_conf,
+                rescued=len(rescued_map),
                 kept=len(lines),
             )
-        return lines, info, pass_multilingual
+        return lines, info, pass_multilingual, backend, len(rescued_map)
 
     started = time.monotonic()
     vocals_wav = separate_vocals_to_wav(
@@ -2063,7 +2145,7 @@ def transcribe_audio_with_metadata(
             os.path.join(job_dir, "audio_vocals_cond.wav"),
             job_id=job_id,
         )
-        text_lines, info, used_multilingual = _run_pass(
+        text_lines, info, used_multilingual, transcription_backend, gemini_rescued = _run_pass(
             conditioned_vocals_wav,
             vad_filter=False,
             vocal_focus=True,
@@ -2073,7 +2155,13 @@ def transcribe_audio_with_metadata(
         if len(text_lines) < 3:
             _job_log(job_id, "stage=transcribe_text_retry", reason="sparse_vocal_sep", lines=len(text_lines))
             wav_path = _convert_to_wav(mp3_path, job_dir, job_id)
-            retry_lines, retry_info, retry_multilingual = _run_pass(
+            (
+                retry_lines,
+                retry_info,
+                retry_multilingual,
+                retry_backend,
+                retry_rescued,
+            ) = _run_pass(
                 wav_path,
                 vad_filter=False,
                 vocal_focus=False,
@@ -2083,10 +2171,14 @@ def transcribe_audio_with_metadata(
             if retry_words > primary_words:
                 text_lines, info = retry_lines, retry_info
                 used_multilingual = retry_multilingual
+                transcription_backend = retry_backend
+                gemini_rescued = retry_rescued
                 used_vocal_focus = False
     else:
         wav_path = _convert_to_wav(mp3_path, job_dir, job_id)
-        text_lines, info, used_multilingual = _run_pass(wav_path, vad_filter=False, vocal_focus=False)
+        text_lines, info, used_multilingual, transcription_backend, gemini_rescued = _run_pass(
+            wav_path, vad_filter=False, vocal_focus=False
+        )
         used_vocal_focus = False
 
     raw_line_count = len(text_lines)
@@ -2127,6 +2219,8 @@ def transcribe_audio_with_metadata(
     _job_log(
         job_id,
         "stage=transcribe_text_done",
+        backend=transcription_backend,
+        gemini_rescued=gemini_rescued,
         language=detected_language,
         language_prob=f"{language_probability:.2f}" if language_probability is not None else "n/a",
         multilingual=used_multilingual,
@@ -2142,6 +2236,8 @@ def transcribe_audio_with_metadata(
         multilingual=used_multilingual,
         used_vocal_focus=used_vocal_focus,
         llm_polished=llm_polished,
+        transcription_backend=transcription_backend,
+        gemini_rescued_spans=gemini_rescued,
     )
 
 

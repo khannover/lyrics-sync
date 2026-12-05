@@ -44,6 +44,13 @@ services:
       - OLLAMA_MODEL=${OLLAMA_MODEL:-gemma4:31b-cloud}
       - OLLAMA_TIMEOUT_SECONDS=${OLLAMA_TIMEOUT_SECONDS:-30}
       - ENABLE_LYRICS_LLM_POLISH=${ENABLE_LYRICS_LLM_POLISH:-true}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - GROQ_WHISPER_MODEL=${GROQ_WHISPER_MODEL:-whisper-large-v3}
+      - ENABLE_GROQ_TRANSCRIBE=${ENABLE_GROQ_TRANSCRIBE:-true}
+      - GEMINI_API_KEY=${GEMINI_API_KEY:-}
+      - GEMINI_RESCUE_MODEL=${GEMINI_RESCUE_MODEL:-gemini-3.8-flash}
+      - GEMINI_MAX_RESCUES_PER_TRACK=${GEMINI_MAX_RESCUES_PER_TRACK:-4}
+      - ENABLE_GEMINI_AUDIO_RESCUE=${ENABLE_GEMINI_AUDIO_RESCUE:-true}
     extra_hosts:
       - "host.docker.internal:host-gateway"
     restart: unless-stopped
