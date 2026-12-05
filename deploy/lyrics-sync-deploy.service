@@ -1,0 +1,18 @@
+[Unit]
+Description=lyrics-sync HMAC Deploy Webhook Listener
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Set User/Group to the host user that owns the lyrics-sync checkout and is in the docker group.
+User=root
+WorkingDirectory=/opt/lyrics-sync
+EnvironmentFile=/etc/lyrics-sync-deploy.env
+ExecStart=/usr/bin/python3 /opt/lyrics-sync/deploy/deploy_webhook.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

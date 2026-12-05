@@ -45,6 +45,59 @@ Docker Compose orchestrates three services:
 | `LYRIC_SYNC_CALLBACK_RETRIES` | `5` | Retry attempts for async webhook delivery |
 | `LYRIC_SYNC_CALLBACK_TIMEOUT_SEC` | `30` | Timeout per webhook delivery attempt in seconds |
 | `LYRIC_SYNC_ACK_RETENTION_SECONDS` | `86400` | Retention window (24h) for acknowledged async jobs |
+| `MODEL_SIZE` | `large-v3-turbo` | Local `faster-whisper` model size (`int8`, CPU) |
+| `ENABLE_VOCAL_SEPARATION` | `true` | Isolate & condition vocals via ONNX MDX-Net (`kuielab_b_vocals.onnx`) before transcription |
+| `GROQ_API_KEY` | *(unset)* | Optional Groq API key to transcribe isolated vocals via hosted `whisper-large-v3` (fails open to local Whisper on 429/error) |
+| `GROQ_WHISPER_MODEL` | `whisper-large-v3` | Groq Whisper model ID when `GROQ_API_KEY` is set |
+| `ENABLE_GROQ_TRANSCRIBE` | `true` | Kill-switch (`false`) to disable Groq even when `GROQ_API_KEY` is present |
+| `GEMINI_API_KEY` | *(unset)* | Optional Google AI Studio key for surgical multimodal audio rescue on low-confidence Whisper spans |
+| `GEMINI_RESCUE_MODEL` | `gemini-3.8-flash` | Gemini model used for low-confidence vocal clip rescue (`thinkingLevel: low` on Gemini 3+) |
+| `GEMINI_MAX_RESCUES_PER_TRACK` | `4` | Max low-confidence spans rescued per track to protect free-tier RPD |
+| `ENABLE_GEMINI_AUDIO_RESCUE` | `true` | Kill-switch (`false`) to disable Gemini audio rescue |
+| `OLLAMA_URL` | *(unset)* | Optional Ollama base URL for fail-open LLM lyric proofreading |
+| `OLLAMA_MODEL` | `gemma4:31b-cloud` | Ollama model used when `OLLAMA_URL` is set |
+| `ENABLE_LYRICS_LLM_POLISH` | `true` | Kill-switch (`false`) to disable Ollama lyric polishing |
+
+### Semi-Automatic Production Deploy Webhook (`/_deploy`)
+
+Production updates can be triggered semi-automatically via an HMAC-SHA256 signed webhook proxied by `nginx` (`/_deploy` → `host.docker.internal:9876`) to a lightweight host-side systemd listener ([`deploy/deploy_webhook.py`](deploy/deploy_webhook.py), pure Python 3 stdlib).
+
+**Semi-automatic gating rules:**
+- Regular `git push` to `main` is **ignored** so work-in-progress commits never rebuild prod.
+- A deploy (`git fetch --prune && git pull --ff-only origin main && docker compose up -d --build`) runs only on:
+  - A direct HMAC-signed `POST /_deploy` (with ±300s timestamp replay protection),
+  - A GitHub **Release** (`action: published`), or
+  - A GitHub tag push matching `refs/tags/deploy-*` (configurable via `DEPLOY_REF_PREFIX`).
+- Concurrent triggers are blocked with `409 Conflict` while a build is in progress.
+
+**One-time host setup (systemd):**
+```bash
+# 1. Generate a strong shared secret (>= 16 chars)
+printf 'DEPLOY_WEBHOOK_SECRET=%s\nDEPLOY_REPO_DIR=/opt/lyrics-sync\n' "$(openssl rand -hex 32)" \
+  | sudo tee /etc/lyrics-sync-deploy.env
+sudo chmod 600 /etc/lyrics-sync-deploy.env
+
+# 2. Install and enable the host service (adjust WorkingDirectory/ExecStart if needed)
+sudo cp deploy/lyrics-sync-deploy.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now lyrics-sync-deploy
+```
+> Keep port `9876` firewalled from the public internet — only Docker's `host.docker.internal` bridge needs to reach it through nginx.
+
+**Triggering a deploy & checking status:**
+```powershell
+# Windows (PowerShell)
+$env:DEPLOY_WEBHOOK_SECRET = "<your-secret>"
+.\scripts\trigger_deploy.ps1
+.\scripts\trigger_deploy.ps1 -Status
+```
+```bash
+# Linux / WSL / macOS
+export DEPLOY_WEBHOOK_SECRET="<your-secret>"
+./scripts/trigger_deploy.sh
+./scripts/trigger_deploy.sh --status
+```
+To trigger from GitHub, add a repository webhook pointing to `https://lyricsync.bancamp.de/_deploy` with Content-Type `application/json`, the same secret, and events **Releases** and/or **Pushes** (then publish a Release or push a `deploy-*` tag).
 
 ---
 
@@ -254,7 +307,7 @@ Smart lyrics extractor with musical tag detection. Extracts embedded lyrics from
   "notes": "Found embedded SYLT and USLT tags"
 }
 ```
-*(If no embedded lyrics exist, `"source"` will be `"transcription"`, `"timed_lyrics_lrc"` will be `null`, and `"plain_lyrics"` will contain the AI transcription).*
+*(If no embedded lyrics exist, `"source"` will be `"transcription"`, `"timed_lyrics_lrc"` will be `null`, and `"plain_lyrics"` will contain the AI transcription — along with `"transcription_backend"` (`"groq"` or `"local"`), `"gemini_rescued_spans"`, `"llm_polished"`, and `"detected_language"`).*
 
 **Example:**
 ```bash
