@@ -210,6 +210,7 @@ class DeployRunner:
             ["git", "fetch", "--prune", "origin"],
             ["git", "pull", "--ff-only", "origin", self.branch],
             ["docker", "compose", "up", "-d", "--build"],
+            ["docker", "compose", "exec", "-T", "nginx", "nginx", "-s", "reload"],
         ]
         try:
             logger.info("Starting deploy (reason=%s, dir=%s)", reason, self.repo_dir)

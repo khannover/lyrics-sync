@@ -136,6 +136,7 @@ def test_http_endpoint_auth_trigger_lock_and_status(tmp_path):
             ["git", "fetch", "--prune", "origin"],
             ["git", "pull", "--ff-only", "origin", "main"],
             ["docker", "compose", "up", "-d", "--build"],
+            ["docker", "compose", "exec", "-T", "nginx", "nginx", "-s", "reload"],
         ]
     finally:
         release_build.set()
