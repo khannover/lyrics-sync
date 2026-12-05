@@ -63,11 +63,6 @@ services:
     restart: unless-stopped
     logging: *default-logging
     networks:
-      default:
-      shared_net:
-        aliases:
-          - lyrics-sync-nginx
-    networks:
       - default
       - shared_net
 
