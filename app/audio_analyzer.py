@@ -23,6 +23,7 @@ from app.genre_classifier import classify_audio_genre
 from app.content_filter import evaluate_content_rating
 from app.audio_fingerprint import generate_audio_fingerprint
 from app.watermark_detector import detect_ai_provenance
+from app.mastering_provenance import lookup_mastered_provenance
 
 logger = logging.getLogger(__name__)
 
@@ -123,6 +124,39 @@ def analyze_audio_profile(
             ai_prov = detect_ai_provenance(mp3_path, force_neural=force_neural)
         except Exception as exc:
             logger.warning("AI provenance detection failed for %s: %s", mp3_path, exc)
+
+        # Fallback: if mastering removed AI markers/spectral roll-off, verify
+        # against the FreeMusiers mastering provenance registry (SHA-256 + Chromaprint).
+        if not ai_prov.get("is_synthetic"):
+            try:
+                reg_match = lookup_mastered_provenance(
+                    mp3_path,
+                    duration_sec=copyright_fp.get("duration_sec"),
+                )
+                if reg_match and reg_match.get("matched"):
+                    rec = reg_match.get("record") or {}
+                    if rec.get("ai_approved"):
+                        sim = float(reg_match.get("similarity") or 1.0)
+                        orig_conf = float(rec.get("ai_confidence") or 0.85)
+                        boosted_conf = round(max(float(ai_prov.get("confidence") or 0.0), max(0.85, orig_conf) * sim), 2)
+                        ai_prov["is_synthetic"] = True
+                        ai_prov["confidence"] = min(1.0, boosted_conf)
+                        ai_prov["detected_source"] = rec.get("ai_source") or "mastered_ai"
+                        signals = ai_prov.setdefault("signals", {})
+                        signals["mastered_registry_match"] = True
+                        signals["mastered_match_type"] = reg_match.get("match_type")
+                        signals["mastered_similarity"] = round(sim, 4)
+                        signals["mastered_job_id"] = rec.get("job_id")
+                        signals["mastered_original_source"] = rec.get("ai_source")
+                        if rec.get("metadata"):
+                            signals["mastered_original_metadata"] = rec["metadata"]
+                        details = signals.setdefault("details", [])
+                        details.append(
+                            f"Matched verified AI-origin mastered track in provenance registry "
+                            f"({reg_match.get('match_type')}, similarity={int(round(sim * 100))}%)."
+                        )
+            except Exception as exc:
+                logger.warning("Mastering provenance fallback lookup failed for %s: %s", mp3_path, exc)
 
     # ── Synthesize Unified Profile ───────────────────────────────────────────
     final_bpm = t2_result.get("bpm") or id3_bpm
