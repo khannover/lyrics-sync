@@ -120,7 +120,7 @@ def analyze_audio_profile(
     }
     if include_ai_provenance:
         try:
-            ai_prov = detect_ai_provenance(mp3_path)
+            ai_prov = detect_ai_provenance(mp3_path, force_neural=force_neural)
         except Exception as exc:
             logger.warning("AI provenance detection failed for %s: %s", mp3_path, exc)
 
