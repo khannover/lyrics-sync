@@ -122,20 +122,43 @@ class TestWatermarkDetector:
 
     def test_spectttra_mel_shape_and_onnx_smoke(self):
         y_16k = np.zeros(80000, dtype=np.float32)
-        mel = _compute_spectttra_mel(y_16k)
-        assert mel.shape[0] == 1
-        assert mel.shape[1] == 1
-        assert mel.shape[2] == 128
-        assert mel.dtype == np.float32
+        mel_120s = _compute_spectttra_mel(y_16k, target_sec=120.0)
+        assert mel_120s.shape == (1, 1, 128, 3751)
+        assert mel_120s.dtype == np.float32
+
+        mel_5s = _compute_spectttra_mel(y_16k, target_sec=5.0)
+        assert mel_5s.shape == (1, 1, 128, 157)
+        assert mel_5s.dtype == np.float32
 
         model_path = _find_neural_model_path()
         if model_path is None:
-            pytest.skip("sonics_spectttra_5s.onnx not present")
+            pytest.skip("sonics_spectttra ONNX model not present")
 
         # Smoke-test real ONNX CPU inference
         res = detect_ai_provenance("/nonexistent.mp3", y=y_16k, sr=16000, force_neural=True)
         assert res["signals"]["neural_ran"] is True
+        assert res["signals"]["neural_model"] == model_path.stem
         assert 0.0 <= res["signals"]["neural_score"] <= 1.0
+
+    def test_find_neural_model_prefers_120s_int8_and_bundled_dir(self, tmp_path):
+        default_dir = tmp_path / "models"
+        bundled_dir = tmp_path / "bundled_models"
+        local_dir = tmp_path / "local_models"
+        default_dir.mkdir()
+        bundled_dir.mkdir()
+        local_dir.mkdir()
+
+        # Even if an old 5s model sits in /app/models (persistent volume), 120s_int8 in /app/bundled_models wins
+        (default_dir / "sonics_spectttra_5s.onnx").write_bytes(b"old5s")
+        expected = bundled_dir / "sonics_spectttra_120s_int8.onnx"
+        expected.write_bytes(b"new120s")
+
+        with patch.object(watermark_detector, "DEFAULT_MODEL_DIR", default_dir), \
+             patch.object(watermark_detector, "BUNDLED_MODEL_DIR", bundled_dir), \
+             patch.object(watermark_detector, "LOCAL_MODEL_DIR", local_dir), \
+             patch.dict(os.environ, {"SONICS_ONNX_MODEL_PATH": ""}, clear=False):
+            found = _find_neural_model_path()
+            assert found == expected
 
     def test_suno_track_detection(self):
         test_track = "/tmp/track1.mp3"

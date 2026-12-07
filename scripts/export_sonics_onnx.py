@@ -1,7 +1,8 @@
 """
-Export awsaf49/sonics-spectttra-alpha-5s from HuggingFace PyTorch weights to ONNX.
+Export awsaf49/sonics-spectttra-alpha-120s (or 5s) from HuggingFace PyTorch weights
+to ONNX and optionally quantize to INT8 (QUInt8).
 
-Produces: models/sonics_spectttra_5s.onnx
+Produces: models/sonics_spectttra_120s_int8.onnx (~19.7 MB)
 Input:    mel_spectrogram [batch, 1, 128, time_frames] (float32, 16kHz 128-mel dB mean-std normalized)
 Output:   logits [batch, 1] (float32, sigmoid(logit) = synthetic probability)
 """
@@ -19,7 +20,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-HF_BASE = "https://huggingface.co/awsaf49/sonics-spectttra-alpha-5s/resolve/main"
+HF_BASE = "https://huggingface.co/awsaf49/sonics-spectttra-alpha-120s/resolve/main"
 GH_RAW = "https://raw.githubusercontent.com/awsaf49/sonics/main"
 
 SONICS_FILES = [
@@ -40,10 +41,11 @@ def _download(url: str, dest: Path) -> None:
 
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
-    out_onnx = repo_root / "models" / "sonics_spectttra_5s.onnx"
+    out_onnx = repo_root / "models" / "sonics_spectttra_120s.onnx"
+    out_int8 = repo_root / "models" / "sonics_spectttra_120s_int8.onnx"
     out_onnx.parent.mkdir(parents=True, exist_ok=True)
 
-    cache_dir = Path(os.getenv("SONICS_EXPORT_CACHE", tempfile.gettempdir())) / "sonics_spectttra_cache"
+    cache_dir = Path(os.getenv("SONICS_EXPORT_CACHE", tempfile.gettempdir())) / "sonics_spectttra_120s_cache"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
     # Fetch minimal pure-PyTorch SONICS source files (no torchaudio/timm needed)
@@ -148,7 +150,7 @@ def main() -> None:
     print(f"Loaded weights strictly: {len(filtered_state)} tensors (missing={missing}, unexpected={unexpected})")
     wrapper.eval()
 
-    dummy = torch.randn(1, 1, 128, 157, dtype=torch.float32)
+    dummy = torch.randn(1, 1, 128, 3751, dtype=torch.float32)
     with torch.no_grad():
         pt_out = wrapper(dummy).numpy()
     print("PyTorch dummy output:", pt_out)
@@ -174,6 +176,15 @@ def main() -> None:
     onnx.checker.check_model(model_proto)
     size_mb = out_onnx.stat().st_size / (1024 * 1024)
     print(f"SUCCESS: Exported and verified {out_onnx} ({size_mb:.2f} MB)")
+
+    try:
+        from onnxruntime.quantization import QuantType, quantize_dynamic
+
+        quantize_dynamic(str(out_onnx), str(out_int8), weight_type=QuantType.QUInt8)
+        int8_mb = out_int8.stat().st_size / (1024 * 1024)
+        print(f"SUCCESS: Quantized INT8 model {out_int8} ({int8_mb:.2f} MB)")
+    except Exception as exc:
+        print(f"Skipping INT8 quantization (onnxruntime not installed): {exc}")
 
 
 if __name__ == "__main__":

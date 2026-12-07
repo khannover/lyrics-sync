@@ -38,9 +38,11 @@ COPY --from=builder /opt/venv /opt/venv
 # Ensure the app uses the virtual environment
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Copy the application code and models
+# Copy the application code and bundled models
+# Note: /app/bundled_models is never shadowed by the persistent model-cache:/app/models volume
 COPY app/ ./app/
-RUN mkdir -p /app/models
+RUN mkdir -p /app/models /app/bundled_models
+COPY models/ /app/bundled_models/
 COPY models/ /app/models/
 
 # Pre-download models at build time

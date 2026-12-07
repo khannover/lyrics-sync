@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import re
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -50,31 +51,40 @@ _C2PA_MARKERS = (
 )
 
 DEFAULT_MODEL_DIR = Path("/app/models")
+BUNDLED_MODEL_DIR = Path("/app/bundled_models")
 LOCAL_MODEL_DIR = Path(__file__).resolve().parent.parent / "models"
-NEURAL_MODEL_FILENAME = "sonics_spectttra_5s.onnx"
+NEURAL_MODEL_FILENAME = "sonics_spectttra_120s_int8.onnx"
+NEURAL_MODEL_CANDIDATES = (
+    "sonics_spectttra_120s_int8.onnx",
+    "sonics_spectttra_120s.onnx",
+    "sonics_spectttra_5s.onnx",
+)
 
 _neural_session = None
 _neural_input_name: Optional[str] = None
+_neural_model_name: Optional[str] = None
+_neural_window_sec: float = 120.0
 _neural_load_attempted = False
 
 
 def _find_neural_model_path() -> Optional[Path]:
-    """Locate the SpecTTTra ONNX model in /app/models or local models/."""
+    """Locate the SpecTTTra ONNX model in /app/models, /app/bundled_models, or local models/."""
     env_override = (os.getenv("SONICS_ONNX_MODEL_PATH") or "").strip()
     if env_override:
         p = Path(env_override)
         if p.is_file():
             return p
-    for base in (DEFAULT_MODEL_DIR, LOCAL_MODEL_DIR):
-        cand = base / NEURAL_MODEL_FILENAME
-        if cand.is_file():
-            return cand
+    for filename in NEURAL_MODEL_CANDIDATES:
+        for base in (DEFAULT_MODEL_DIR, BUNDLED_MODEL_DIR, LOCAL_MODEL_DIR):
+            cand = base / filename
+            if cand.is_file():
+                return cand
     return None
 
 
 def _get_neural_session():
     """Lazily initialize the CPU ONNXRuntime session for SONICS SpecTTTra."""
-    global _neural_session, _neural_input_name, _neural_load_attempted
+    global _neural_session, _neural_input_name, _neural_model_name, _neural_window_sec, _neural_load_attempted
     if _neural_session is not None:
         return _neural_session, _neural_input_name
     if _neural_load_attempted:
@@ -83,14 +93,17 @@ def _get_neural_session():
     _neural_load_attempted = True
     model_path = _find_neural_model_path()
     if not model_path:
-        logger.debug("SONICS SpecTTTra ONNX model not found (%s); Tier 3 disabled.", NEURAL_MODEL_FILENAME)
+        logger.warning(
+            "SONICS SpecTTTra ONNX model not found (%s); Tier 3 neural AI detection disabled.",
+            ", ".join(NEURAL_MODEL_CANDIDATES),
+        )
         return None, None
 
     try:
         import onnxruntime as ort
 
         opts = ort.SessionOptions()
-        opts.intra_op_num_threads = int(os.getenv("SONICS_CPU_THREADS", "2"))
+        opts.intra_op_num_threads = int(os.getenv("SONICS_CPU_THREADS", "4"))
         opts.inter_op_num_threads = 1
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
 
@@ -100,7 +113,14 @@ def _get_neural_session():
             providers=["CPUExecutionProvider"],
         )
         _neural_input_name = _neural_session.get_inputs()[0].name
-        logger.info("Loaded SONICS SpecTTTra ONNX model from %s (input=%s)", model_path, _neural_input_name)
+        _neural_model_name = model_path.stem
+        _neural_window_sec = 5.0 if "5s" in model_path.name.lower() else 120.0
+        logger.info(
+            "Loaded SONICS SpecTTTra ONNX model from %s (input=%s, window=%.0fs)",
+            model_path,
+            _neural_input_name,
+            _neural_window_sec,
+        )
         return _neural_session, _neural_input_name
     except Exception as exc:
         logger.warning("Failed to initialize SONICS SpecTTTra ONNX session: %s", exc)
@@ -224,19 +244,60 @@ def _select_peak_rms_window(
     return y, loaded_sr
 
 
-def _compute_spectttra_mel(y_16k: np.ndarray) -> np.ndarray:
+def _decode_audio_mono_16k(audio_path: str) -> Optional[np.ndarray]:
+    """Fast single-pass ffmpeg decode to mono 16 kHz float32 PCM, with librosa fallback."""
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-nostdin",
+                "-v",
+                "error",
+                "-i",
+                audio_path,
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "f32le",
+                "-",
+            ],
+            capture_output=True,
+            timeout=30,
+            check=True,
+        )
+        if proc.stdout:
+            return np.frombuffer(proc.stdout, dtype=np.float32).copy()
+    except Exception as exc:
+        logger.debug("ffmpeg mono 16k decode skipped for %s: %s", audio_path, exc)
+
+    try:
+        import librosa
+
+        y_16k, _ = librosa.load(audio_path, sr=16000, mono=True)
+        return y_16k.astype(np.float32) if len(y_16k) > 0 else None
+    except Exception as exc:
+        logger.warning("Failed to decode audio for neural SpecTTTra (%s): %s", audio_path, exc)
+        return None
+
+
+def _compute_spectttra_mel(y_16k: np.ndarray, target_sec: float = 120.0) -> np.ndarray:
     """
     Compute the exact 128-mel dB normalized spectrogram expected by
-    awsaf49/sonics-spectttra-alpha-5s (16kHz, n_fft=2048, hop=512, 20-8000 Hz,
+    awsaf49/sonics-spectttra-alpha (16kHz, n_fft=2048, hop=512, 20-8000 Hz,
     top_db=80, mean-std norm).
     """
     import librosa
 
-    target_len = 80000  # 5.0 seconds @ 16kHz
-    if len(y_16k) < target_len:
-        y_16k = np.pad(y_16k, (0, target_len - len(y_16k)), mode="constant")
-    elif len(y_16k) > target_len:
-        y_16k = y_16k[:target_len]
+    target_len = int(round(target_sec * 16000))
+    n = len(y_16k)
+    if n < target_len:
+        y_16k = np.pad(y_16k, (0, target_len - n), mode="constant")
+    elif n > target_len:
+        # Center-crop to match SONICS evaluation on full-length tracks
+        start = (n - target_len) // 2
+        y_16k = y_16k[start : start + target_len]
 
     # Peak normalize audio (config.audio.normalize = true)
     peak = float(np.max(np.abs(y_16k)))
@@ -273,8 +334,12 @@ def _run_neural_spectttra(
     sr: Optional[int] = None,
 ) -> Optional[float]:
     """
-    Run Tier-3 SONICS SpecTTTra-alpha-5s ONNX inference on up to 3 windows (25%, 50%, 75%)
-    and return the mean synthetic probability in [0.0, 1.0], or None if unavailable.
+    Run Tier-3 SONICS SpecTTTra ONNX inference and return the synthetic
+    probability in [0.0, 1.0], or None if unavailable.
+
+    - For SpecTTTra-alpha-120s (default): single full-context 120s center-crop pass
+      (0.96 sensitivity / 0.99 specificity / 0.97 F1 in SONICS ICLR 2025).
+    - For legacy SpecTTTra-alpha-5s: averages up to 3 windows (25%, 50%, 75%).
     """
     session, input_name = _get_neural_session()
     if session is None or not input_name:
@@ -283,10 +348,20 @@ def _run_neural_spectttra(
     try:
         import librosa
 
+        window_sec = _neural_window_sec
         segments_16k: List[np.ndarray] = []
+
         if y is not None and sr is not None and len(y) > 0:
-            y_16k = librosa.resample(y.astype(np.float32), orig_sr=sr, target_sr=16000) if sr != 16000 else y.astype(np.float32)
+            y_16k = (
+                librosa.resample(y.astype(np.float32), orig_sr=sr, target_sr=16000)
+                if sr != 16000
+                else y.astype(np.float32)
+            )
             segments_16k.append(y_16k)
+        elif window_sec >= 60.0:
+            y_16k = _decode_audio_mono_16k(audio_path)
+            if y_16k is not None and len(y_16k) > 0:
+                segments_16k.append(y_16k)
         else:
             dur = duration_sec or 0.0
             if dur <= 0:
@@ -295,13 +370,13 @@ def _run_neural_spectttra(
                 except Exception:
                     dur = 0.0
             if dur <= 12.0:
-                seg, _ = librosa.load(audio_path, sr=16000, offset=0.0, duration=5.0)
+                seg, _ = librosa.load(audio_path, sr=16000, offset=0.0, duration=window_sec)
                 if len(seg) > 0:
                     segments_16k.append(seg)
             else:
                 for frac in (0.25, 0.50, 0.75):
-                    off = max(0.0, dur * frac - 2.5)
-                    seg, _ = librosa.load(audio_path, sr=16000, offset=off, duration=5.0)
+                    off = max(0.0, dur * frac - window_sec * 0.5)
+                    seg, _ = librosa.load(audio_path, sr=16000, offset=off, duration=window_sec)
                     if len(seg) >= 16000:
                         segments_16k.append(seg)
 
@@ -310,7 +385,7 @@ def _run_neural_spectttra(
 
         probs: List[float] = []
         for seg in segments_16k:
-            mel_tensor = _compute_spectttra_mel(seg)
+            mel_tensor = _compute_spectttra_mel(seg, target_sec=window_sec)
             outputs = session.run(None, {input_name: mel_tensor})
             logit = float(np.asarray(outputs[0]).reshape(-1)[0])
             # Numerically stable sigmoid
@@ -508,6 +583,7 @@ def detect_ai_provenance(
             "spectral_cutoff_khz": spectral_cutoff_khz,
             "neural_ran": neural_ran,
             "neural_score": neural_score,
+            "neural_model": _neural_model_name if neural_ran else None,
             "details": details,
         },
         "analysis_time_sec": elapsed,
