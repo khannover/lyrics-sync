@@ -9,6 +9,7 @@ venv/
 models/*.onnx
 !models/genre_discogs400.onnx
 !models/sonics_spectttra_120s_int8.onnx
+!models/ai_fakeprint_detector.onnx
 models/*.json
 !models/genre_discogs400.json
 

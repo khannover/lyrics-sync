@@ -59,12 +59,17 @@ NEURAL_MODEL_CANDIDATES = (
     "sonics_spectttra_120s.onnx",
     "sonics_spectttra_5s.onnx",
 )
+FAKEPRINT_MODEL_FILENAME = "ai_fakeprint_detector.onnx"
 
 _neural_session = None
 _neural_input_name: Optional[str] = None
 _neural_model_name: Optional[str] = None
 _neural_window_sec: float = 120.0
 _neural_load_attempted = False
+
+_fakeprint_session = None
+_fakeprint_input_name: Optional[str] = None
+_fakeprint_load_attempted = False
 
 
 def _find_neural_model_path() -> Optional[Path]:
@@ -124,6 +129,55 @@ def _get_neural_session():
         return _neural_session, _neural_input_name
     except Exception as exc:
         logger.warning("Failed to initialize SONICS SpecTTTra ONNX session: %s", exc)
+        return None, None
+
+
+def _find_fakeprint_model_path() -> Optional[Path]:
+    """Locate the spectral fakeprint ONNX model in /app/models, /app/bundled_models, or local models/."""
+    env_override = (os.getenv("FAKEPRINT_ONNX_MODEL_PATH") or "").strip()
+    if env_override:
+        p = Path(env_override)
+        if p.is_file():
+            return p
+    for base in (DEFAULT_MODEL_DIR, BUNDLED_MODEL_DIR, LOCAL_MODEL_DIR):
+        cand = base / FAKEPRINT_MODEL_FILENAME
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _get_fakeprint_session():
+    """Lazily initialize the CPU ONNXRuntime session for the ISMIR 2025 spectral fakeprint detector."""
+    global _fakeprint_session, _fakeprint_input_name, _fakeprint_load_attempted
+    if _fakeprint_session is not None:
+        return _fakeprint_session, _fakeprint_input_name
+    if _fakeprint_load_attempted:
+        return None, None
+
+    _fakeprint_load_attempted = True
+    model_path = _find_fakeprint_model_path()
+    if not model_path:
+        logger.debug("Spectral fakeprint ONNX model not found (%s); fakeprint check disabled.", FAKEPRINT_MODEL_FILENAME)
+        return None, None
+
+    try:
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 2
+        opts.inter_op_num_threads = 1
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+
+        _fakeprint_session = ort.InferenceSession(
+            str(model_path),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
+        _fakeprint_input_name = _fakeprint_session.get_inputs()[0].name
+        logger.info("Loaded spectral fakeprint ONNX model from %s (input=%s)", model_path, _fakeprint_input_name)
+        return _fakeprint_session, _fakeprint_input_name
+    except Exception as exc:
+        logger.warning("Failed to initialize spectral fakeprint ONNX session: %s", exc)
         return None, None
 
 
@@ -326,42 +380,163 @@ def _compute_spectttra_mel(y_16k: np.ndarray, target_sec: float = 120.0) -> np.n
     return mel_norm[np.newaxis, np.newaxis, :, :].astype(np.float32)
 
 
+def _extract_fakeprint(y_16k: np.ndarray) -> Optional[np.ndarray]:
+    """
+    Extract the 3585-bin spectral fakeprint feature vector (Afchar et al., ISMIR 2025):
+    16 kHz, n_fft=8192, hop=4096, 1000-8000 Hz, lower hull (minimum_filter1d size=10),
+    clipped to [-45, 5] dB and peak-normalized.
+
+    Returns None for clips shorter than 5s, silence, or narrowband signals with no
+    broadband energy in 1-8 kHz (prevents positive-bias false positives on silent inputs).
+    """
+    if y_16k is None or len(y_16k) < 16000 * 5:
+        return None
+
+    rms = float(np.sqrt(np.mean(y_16k.astype(np.float64) ** 2)))
+    if rms < 1e-4:
+        return None
+
+    import librosa
+    from scipy.ndimage import minimum_filter1d
+
+    max_samples = 300 * 16000
+    if len(y_16k) > max_samples:
+        y_16k = y_16k[:max_samples]
+
+    stft = librosa.stft(
+        y=y_16k.astype(np.float32),
+        n_fft=8192,
+        hop_length=4096,
+        win_length=8192,
+        window="hann",
+        center=True,
+    )
+    power = np.abs(stft) ** 2
+    spec_db = 10.0 * np.log10(np.clip(power, 1e-10, 1e6))
+    mean_spec = np.mean(spec_db, axis=1)
+
+    freq_bins = np.linspace(0.0, 8000.0, num=(8192 // 2) + 1)
+    mask = (freq_bins >= 1000.0) & (freq_bins <= 8000.0)
+    freq_spec = mean_spec[mask]
+
+    hull = minimum_filter1d(freq_spec, size=10, mode="nearest")
+    hull = np.clip(hull, -45.0, None)
+    residue = np.clip(freq_spec - hull, 0.0, 5.0)
+    max_val = float(np.max(residue))
+    if max_val < 0.5:
+        return None
+
+    fp = residue / (max_val + 1e-6)
+    return fp.astype(np.float32).reshape(1, -1)
+
+
+def _run_fakeprint_detector(
+    audio_path: str,
+    *,
+    y_16k: Optional[np.ndarray] = None,
+    y: Optional[np.ndarray] = None,
+    sr: Optional[int] = None,
+) -> Optional[float]:
+    """Run the 14 KB ISMIR 2025 spectral fakeprint ONNX detector and return AI probability."""
+    session, input_name = _get_fakeprint_session()
+    if session is None or not input_name:
+        return None
+
+    try:
+        if y_16k is None:
+            if y is not None and sr is not None and len(y) > 0:
+                import librosa
+
+                y_16k = (
+                    librosa.resample(y.astype(np.float32), orig_sr=sr, target_sr=16000)
+                    if sr != 16000
+                    else y.astype(np.float32)
+                )
+            elif audio_path and os.path.isfile(audio_path):
+                y_16k = _decode_audio_mono_16k(audio_path)
+
+        if y_16k is None:
+            return None
+
+        fp = _extract_fakeprint(y_16k)
+        if fp is None:
+            return None
+
+        outputs = session.run(None, {input_name: fp})
+        prob = float(np.asarray(outputs[0]).reshape(-1)[0])
+        return max(0.0, min(1.0, prob))
+    except Exception as exc:
+        logger.warning("Spectral fakeprint ONNX inference failed for %s: %s", audio_path, exc)
+        return None
+
+
 def _run_neural_spectttra(
     audio_path: str,
     duration_sec: Optional[float],
     *,
     y: Optional[np.ndarray] = None,
     sr: Optional[int] = None,
+    y_16k: Optional[np.ndarray] = None,
 ) -> Optional[float]:
     """
     Run Tier-3 SONICS SpecTTTra ONNX inference and return the synthetic
     probability in [0.0, 1.0], or None if unavailable.
 
-    - For SpecTTTra-alpha-120s (default): single full-context 120s center-crop pass
-      (0.96 sensitivity / 0.99 specificity / 0.97 F1 in SONICS ICLR 2025).
+    - For SpecTTTra-alpha-120s (default): runs the middle 120s crop; on long tracks
+      (> 160s) where the middle crop is below threshold, also checks the trailing
+      120s crop and returns the higher score.
     - For legacy SpecTTTra-alpha-5s: averages up to 3 windows (25%, 50%, 75%).
     """
     session, input_name = _get_neural_session()
     if session is None or not input_name:
         return None
 
+    def _infer_segment(seg: np.ndarray, target_sec: float) -> float:
+        mel_tensor = _compute_spectttra_mel(seg, target_sec=target_sec)
+        outputs = session.run(None, {input_name: mel_tensor})
+        logit = float(np.asarray(outputs[0]).reshape(-1)[0])
+        if logit >= 0:
+            return 1.0 / (1.0 + math.exp(-logit))
+        exp_l = math.exp(logit)
+        return exp_l / (1.0 + exp_l)
+
     try:
         import librosa
 
         window_sec = _neural_window_sec
-        segments_16k: List[np.ndarray] = []
 
+        if window_sec >= 60.0:
+            if y_16k is None:
+                if y is not None and sr is not None and len(y) > 0:
+                    y_16k = (
+                        librosa.resample(y.astype(np.float32), orig_sr=sr, target_sr=16000)
+                        if sr != 16000
+                        else y.astype(np.float32)
+                    )
+                else:
+                    y_16k = _decode_audio_mono_16k(audio_path)
+
+            if y_16k is None or len(y_16k) == 0:
+                return None
+
+            mid_prob = _infer_segment(y_16k, window_sec)
+            target_len = int(round(window_sec * 16000))
+            # On long tracks (> 160s), if the center crop is below threshold, also check
+            # the trailing 120s where AI chorus/outro artifacts often concentrate.
+            if mid_prob < 0.55 and len(y_16k) > int(160 * 16000):
+                end_prob = _infer_segment(y_16k[-target_len:], window_sec)
+                return max(mid_prob, end_prob)
+            return mid_prob
+
+        # Legacy 5s multi-window path
+        segments_16k: List[np.ndarray] = []
         if y is not None and sr is not None and len(y) > 0:
-            y_16k = (
+            seg_16k = (
                 librosa.resample(y.astype(np.float32), orig_sr=sr, target_sr=16000)
                 if sr != 16000
                 else y.astype(np.float32)
             )
-            segments_16k.append(y_16k)
-        elif window_sec >= 60.0:
-            y_16k = _decode_audio_mono_16k(audio_path)
-            if y_16k is not None and len(y_16k) > 0:
-                segments_16k.append(y_16k)
+            segments_16k.append(seg_16k)
         else:
             dur = duration_sec or 0.0
             if dur <= 0:
@@ -383,19 +558,7 @@ def _run_neural_spectttra(
         if not segments_16k:
             return None
 
-        probs: List[float] = []
-        for seg in segments_16k:
-            mel_tensor = _compute_spectttra_mel(seg, target_sec=window_sec)
-            outputs = session.run(None, {input_name: mel_tensor})
-            logit = float(np.asarray(outputs[0]).reshape(-1)[0])
-            # Numerically stable sigmoid
-            if logit >= 0:
-                prob = 1.0 / (1.0 + math.exp(-logit))
-            else:
-                exp_l = math.exp(logit)
-                prob = exp_l / (1.0 + exp_l)
-            probs.append(prob)
-
+        probs = [_infer_segment(seg, window_sec) for seg in segments_16k]
         return float(np.mean(probs)) if probs else None
     except Exception as exc:
         logger.warning("SONICS SpecTTTra ONNX inference failed for %s: %s", audio_path, exc)
@@ -448,6 +611,8 @@ def detect_ai_provenance(
     spectral_cutoff_khz = 0.0
     neural_ran = False
     neural_score: Optional[float] = None
+    fakeprint_ran = False
+    fakeprint_score: Optional[float] = None
     detected_source: Optional[str] = None
     confidence = 0.0
 
@@ -548,9 +713,13 @@ def detect_ai_provenance(
         except Exception as exc:
             logger.warning("Spectral watermark analysis failed for %s: %s", audio_path, exc)
 
-    # ── 3. Tier 3: Neural ONNX Classifier (SONICS SpecTTTra-alpha-5s) ────────
+    # ── 3. Tier 3: Neural ONNX Ensemble (SpecTTTra-120s + Spectral Fakeprint) ─
     if (file_exists or (y is not None and sr is not None)) and (force_neural or confidence < 0.50):
-        prob = _run_neural_spectttra(audio_path, duration_sec, y=y, sr=sr)
+        shared_y_16k: Optional[np.ndarray] = None
+        if file_exists and (y is None or sr is None):
+            shared_y_16k = _decode_audio_mono_16k(audio_path)
+
+        prob = _run_neural_spectttra(audio_path, duration_sec, y=y, sr=sr, y_16k=shared_y_16k)
         if prob is not None:
             neural_ran = True
             neural_score = round(prob, 4)
@@ -565,6 +734,23 @@ def detect_ai_provenance(
                 details.append(
                     f"Neural SpecTTTra classifier scored {int(round(prob * 100))}% synthetic probability (below threshold)."
                 )
+
+        if force_neural or confidence < 0.50:
+            fp_prob = _run_fakeprint_detector(audio_path, y_16k=shared_y_16k, y=y, sr=sr)
+            if fp_prob is not None:
+                fakeprint_ran = True
+                fakeprint_score = round(fp_prob, 4)
+                if fp_prob >= 0.85:
+                    if not detected_source:
+                        detected_source = "neural_ai"
+                    confidence = max(confidence, round(fp_prob, 2))
+                    details.append(
+                        f"Spectral fakeprint detector identified neural vocoder artifacts ({int(round(fp_prob * 100))}% probability)."
+                    )
+                else:
+                    details.append(
+                        f"Spectral fakeprint detector scored {int(round(fp_prob * 100))}% synthetic probability (below threshold)."
+                    )
 
     elapsed = round(time.monotonic() - start_time, 3)
 
@@ -584,6 +770,8 @@ def detect_ai_provenance(
             "neural_ran": neural_ran,
             "neural_score": neural_score,
             "neural_model": _neural_model_name if neural_ran else None,
+            "fakeprint_ran": fakeprint_ran,
+            "fakeprint_score": fakeprint_score,
             "details": details,
         },
         "analysis_time_sec": elapsed,

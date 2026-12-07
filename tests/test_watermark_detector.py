@@ -10,6 +10,8 @@ import pytest
 from app import watermark_detector
 from app.watermark_detector import (
     _compute_spectttra_mel,
+    _extract_fakeprint,
+    _find_fakeprint_model_path,
     _find_neural_model_path,
     _scan_c2pa_bytes,
     detect_ai_provenance,
@@ -159,6 +161,36 @@ class TestWatermarkDetector:
              patch.dict(os.environ, {"SONICS_ONNX_MODEL_PATH": ""}, clear=False):
             found = _find_neural_model_path()
             assert found == expected
+
+    def test_fakeprint_guards_and_fallback(self):
+        # Silence and <5s clips must be skipped (never trigger positive bias)
+        assert _extract_fakeprint(np.zeros(16000 * 10, dtype=np.float32)) is None
+        rng = np.random.default_rng(123)
+        assert _extract_fakeprint((0.1 * rng.standard_normal(16000 * 3)).astype(np.float32)) is None
+
+        # Broadband 10s audio extracts a valid (1, 3585) feature vector
+        noise = (0.1 * rng.standard_normal(16000 * 10)).astype(np.float32)
+        fp = _extract_fakeprint(noise)
+        assert fp is not None
+        assert fp.shape == (1, 3585)
+        assert fp.dtype == np.float32
+
+        # Fallback: SpecTTTra below threshold, Fakeprint >= 0.85 -> flagged synthetic
+        noise_44k = (0.1 * rng.standard_normal(44100 * 10)).astype(np.float32)
+        with patch.object(watermark_detector, "_run_neural_spectttra", return_value=0.15), \
+             patch.object(watermark_detector, "_run_fakeprint_detector", return_value=0.99):
+            res = detect_ai_provenance("/nonexistent.mp3", y=noise_44k, sr=44100)
+            assert res["is_synthetic"] is True
+            assert res["detected_source"] == "neural_ai"
+            assert res["confidence"] == 0.99
+            assert res["signals"]["fakeprint_ran"] is True
+            assert res["signals"]["fakeprint_score"] == 0.99
+
+        # Real fakeprint ONNX model smoke test on broadband white noise -> low score (not AI)
+        if _find_fakeprint_model_path() is not None:
+            score = watermark_detector._run_fakeprint_detector("/nonexistent.mp3", y_16k=noise)
+            assert score is not None
+            assert score < 0.50
 
     def test_suno_track_detection(self):
         test_track = "/tmp/track1.mp3"
