@@ -161,6 +161,7 @@ class TranscriptionPassResult:
     detected_language: Optional[str]
     language_probability: Optional[float]
     pass_name: str
+    segments: List[dict] = field(default_factory=list)
 
 
 @dataclass
@@ -806,13 +807,15 @@ def _transcribe_with_word_timestamps(
     beam_size: int = 1,
     vad_filter: bool = False,
     pass_name: str = "fast",
+    force_auto_language: bool = False,
+    task: str = "transcribe",
 ) -> TranscriptionPassResult:
     """
     Transcribe audio with word-level timestamps using faster-whisper.
     Returns: [{"word": "hello", "start": 0.0, "end": 0.52}, ...]
     """
     model = _get_model()
-    language = _detect_language_hint(lyrics_text)
+    language = None if force_auto_language else _detect_language_hint(lyrics_text)
     duration_ms = _get_audio_duration_ms(wav_path) if not vad_filter else 0
     clip_timestamps = _build_contiguous_clip_timestamps(duration_ms) if not vad_filter else None
 
@@ -821,6 +824,7 @@ def _transcribe_with_word_timestamps(
         "stage=transcribe_start",
         transcription_pass=pass_name,
         language_hint=language or "auto",
+        task=task,
         beam_size=beam_size,
         vad_filter=vad_filter,
         windows=(len(clip_timestamps) // 2) if clip_timestamps else "auto",
@@ -831,7 +835,8 @@ def _transcribe_with_word_timestamps(
         "beam_size": beam_size,
         "word_timestamps": True,
         "language": language,
-        "multilingual": language is None,
+        "multilingual": language is None and task == "transcribe",
+        "task": task,
         "language_detection_segments": 4,
         "language_detection_threshold": 0.6,
         "initial_prompt": None,
@@ -847,7 +852,17 @@ def _transcribe_with_word_timestamps(
     segments, info = model.transcribe(wav_path, **transcribe_kwargs)
 
     raw_words = []
+    segments_out: List[dict] = []
     for segment in segments:
+        seg_text = (getattr(segment, "text", None) or "").strip()
+        if seg_text:
+            segments_out.append(
+                {
+                    "start": float(getattr(segment, "start", 0.0) or 0.0),
+                    "end": float(getattr(segment, "end", 0.0) or 0.0),
+                    "text": seg_text,
+                }
+            )
         if segment.words:
             for word in segment.words:
                 raw_words.append(
@@ -875,6 +890,7 @@ def _transcribe_with_word_timestamps(
         detected_language=info.language,
         language_probability=float(info.language_probability),
         pass_name=pass_name,
+        segments=segments_out,
     )
 
 
@@ -1834,6 +1850,101 @@ def _candidate_score(result: AlignmentResult) -> Tuple[float, float, float, floa
     )
 
 
+def _build_cross_lingual_alignment_result(
+    lyrics_lines: List[str],
+    transcription: TranscriptionPassResult,
+    duration_ms: int,
+    *,
+    written_language: Optional[str],
+    job_id: Optional[str] = None,
+) -> Optional[AlignmentResult]:
+    """Run semantic cross-lingual alignment and wrap the output as an AlignmentResult."""
+    from app.cross_lingual_aligner import align_cross_lingual
+
+    cl_result = align_cross_lingual(
+        lyrics_lines,
+        transcription.words,
+        duration_ms,
+        whisper_segments=transcription.segments,
+        written_language=written_language,
+        sung_language=transcription.detected_language,
+        is_marker_fn=_is_marker,
+        normalize_fn=_normalize,
+        lyric_word_entries_fn=_lyric_word_entries,
+        word_timing_cls=WordTiming,
+        job_id=job_id,
+    )
+    if cl_result is None:
+        return None
+
+    unique_ratio, coverage_ratio, _max_ts = _summarize_line_metrics(cl_result.lines, duration_ms)
+    audio_transcript = " ".join(
+        str(w.get("word") or "").strip()
+        for w in transcription.words
+        if str(w.get("word") or "").strip()
+    )
+    audio_content_rating = evaluate_content_rating(audio_transcript)
+    pass_label = f"{transcription.pass_name}+cross_lingual"
+
+    report = {
+        "quality": cl_result.quality,
+        "warnings": list(cl_result.warnings),
+        "line_count": len(cl_result.lines),
+        "duration_ms": duration_ms,
+        "whisper_word_count": len(transcription.words),
+        "coverage_ratio": round(coverage_ratio, 3),
+        "unique_ratio": round(unique_ratio, 3),
+        "word_match_ratio": round(cl_result.anchored_ratio, 3),
+        "lyrics_mismatch": False,
+        "cross_lingual": True,
+        "written_language": written_language,
+        "sung_language": transcription.detected_language,
+        "cross_lingual_backend": cl_result.backend,
+        "cross_lingual_matched_lines": cl_result.matched_lines,
+        "cross_lingual_total_lines": cl_result.total_lines,
+        "audio_content_rating": audio_content_rating,
+        "language": transcription.detected_language,
+        "language_probability": (
+            round(transcription.language_probability, 3)
+            if transcription.language_probability is not None
+            else None
+        ),
+        "transcription_pass": pass_label,
+    }
+    return AlignmentResult(
+        lines=cl_result.lines,
+        quality=cl_result.quality,
+        warnings=list(cl_result.warnings),
+        report=report,
+        word_timings=cl_result.word_timings,
+        detected_language=transcription.detected_language,
+        language_probability=transcription.language_probability,
+        transcription_pass=pass_label,
+    )
+
+
+def _probe_audio_language(
+    wav_path: str,
+    *,
+    lock_threshold: float = 0.70,
+    job_id: Optional[str] = None,
+) -> Tuple[Optional[str], Optional[float]]:
+    """Lightweight pre-flight vocal language probe (only loads model when wav exists on disk)."""
+    if not wav_path or not os.path.isfile(wav_path):
+        return None, None
+    try:
+        model = _get_model()
+        return _detect_dominant_vocal_language(
+            model,
+            wav_path,
+            lock_threshold=lock_threshold,
+            job_id=job_id,
+        )
+    except Exception as exc:
+        logger.warning("Pre-flight audio language probe skipped: %s", exc)
+        return None, None
+
+
 def align_lyrics_to_audio(
     mp3_path: str,
     lyrics_text: str,
@@ -1857,26 +1968,61 @@ def align_lyrics_to_audio(
         raise ValueError("No lyrics lines found")
     _job_log(job_id, "stage=lyrics_parsed", lines=len(lyrics_lines))
 
-    attempts = [
-        {"audio_path": wav_path, "beam_size": 1, "vad_filter": False, "pass_name": "fast"},
-        {"audio_path": wav_path, "beam_size": 5, "vad_filter": True, "pass_name": "vad_retry"},
-    ]
+    written_language = _detect_language_hint(lyrics_text)
+    probed_audio_lang: Optional[str] = None
+    if written_language is not None and not is_placeholder_lyrics(lyrics_text):
+        probed_audio_lang, _probed_prob = _probe_audio_language(wav_path, job_id=job_id)
+
+    upfront_cross_lingual = bool(
+        written_language
+        and probed_audio_lang
+        and probed_audio_lang != written_language
+    )
+    if upfront_cross_lingual:
+        _job_log(
+            job_id,
+            "stage=cross_lingual_detected_upfront",
+            written_lang=written_language,
+            sung_lang=probed_audio_lang,
+        )
+        attempts = [
+            {
+                "audio_path": wav_path,
+                "beam_size": 1,
+                "vad_filter": False,
+                "pass_name": "auto_lang",
+                "force_auto_language": True,
+            }
+        ]
+    else:
+        attempts = [
+            {"audio_path": wav_path, "beam_size": 1, "vad_filter": False, "pass_name": "fast"},
+            {"audio_path": wav_path, "beam_size": 5, "vad_filter": True, "pass_name": "vad_retry"},
+        ]
 
     candidates: List[AlignmentResult] = []
+    transcriptions_by_pass: List[TranscriptionPassResult] = []
     vocal_focus_added = False
+    focused_path: Optional[str] = None
     idx = 0
     while idx < len(attempts):
         attempt = attempts[idx]
         if idx > 0 and candidates and not _needs_retry(max(candidates, key=_candidate_score)):
             break
+        transcribe_kwargs: Dict[str, Any] = {
+            "lyrics_text": None if attempt.get("force_auto_language") else lyrics_text,
+            "job_id": job_id,
+            "beam_size": attempt["beam_size"],
+            "vad_filter": attempt["vad_filter"],
+            "pass_name": attempt["pass_name"],
+        }
+        if attempt.get("force_auto_language"):
+            transcribe_kwargs["force_auto_language"] = True
         transcription = _transcribe_with_word_timestamps(
             attempt["audio_path"],
-            lyrics_text=lyrics_text,
-            job_id=job_id,
-            beam_size=attempt["beam_size"],
-            vad_filter=attempt["vad_filter"],
-            pass_name=attempt["pass_name"],
+            **transcribe_kwargs,
         )
+        transcriptions_by_pass.append(transcription)
         _job_log(
             job_id,
             "stage=dtw_start",
@@ -1903,7 +2049,12 @@ def align_lyrics_to_audio(
         )
         candidates.append(candidate)
         best_candidate = max(candidates, key=_candidate_score)
-        if idx == len(attempts) - 1 and not vocal_focus_added and _needs_retry(best_candidate):
+        if (
+            not upfront_cross_lingual
+            and idx == len(attempts) - 1
+            and not vocal_focus_added
+            and _needs_retry(best_candidate)
+        ):
             focused_path = _create_vocal_focus_wav(mp3_path, job_dir, job_id=job_id)
             if focused_path:
                 attempts.append(
@@ -1916,6 +2067,111 @@ def align_lyrics_to_audio(
                 )
                 vocal_focus_added = True
         idx += 1
+
+    # Cross-lingual alignment: triggered either up-front when vocal language probe != written_language,
+    # or as a fallback when lexical matching failed (word_match_ratio < 0.40).
+    best_so_far = max(candidates, key=_candidate_score) if candidates else None
+    best_match_ratio = float((best_so_far.report or {}).get("word_match_ratio") or 0.0) if best_so_far else 0.0
+    if (
+        best_so_far is not None
+        and not is_placeholder_lyrics(lyrics_text)
+        and (upfront_cross_lingual or best_match_ratio < 0.40)
+    ):
+        auto_transcription: Optional[TranscriptionPassResult] = None
+        if upfront_cross_lingual and transcriptions_by_pass:
+            auto_transcription = transcriptions_by_pass[0]
+        elif written_language is not None:
+            auto_audio = focused_path or wav_path
+            auto_transcription = _transcribe_with_word_timestamps(
+                auto_audio,
+                lyrics_text=None,
+                job_id=job_id,
+                beam_size=5,
+                vad_filter=False,
+                pass_name="auto_lang",
+                force_auto_language=True,
+            )
+            auto_lex_candidate = _build_candidate_result(
+                lyrics_lines,
+                auto_transcription.words,
+                duration_ms,
+                detected_language=auto_transcription.detected_language,
+                language_probability=auto_transcription.language_probability,
+                transcription_pass=auto_transcription.pass_name,
+            )
+            candidates.append(auto_lex_candidate)
+            best_so_far = max(candidates, key=_candidate_score)
+            best_match_ratio = float((best_so_far.report or {}).get("word_match_ratio") or 0.0)
+        elif transcriptions_by_pass:
+            auto_transcription = max(transcriptions_by_pass, key=lambda t: len(t.words))
+
+        lang_confirmed_different = bool(
+            upfront_cross_lingual
+            or (
+                written_language
+                and auto_transcription is not None
+                and auto_transcription.detected_language
+                and auto_transcription.detected_language != written_language
+            )
+        )
+        cl_match_threshold = 0.65 if lang_confirmed_different else 0.30
+
+        if (
+            auto_transcription is not None
+            and len(auto_transcription.words) >= 8
+            and best_match_ratio < cl_match_threshold
+            and (
+                written_language is None
+                or lang_confirmed_different
+            )
+        ):
+            _job_log(
+                job_id,
+                "stage=cross_lingual_start",
+                written_lang=written_language or "unknown",
+                sung_lang=auto_transcription.detected_language or "unknown",
+                whisper_words=len(auto_transcription.words),
+            )
+            cl_candidate = _build_cross_lingual_alignment_result(
+                lyrics_lines,
+                auto_transcription,
+                duration_ms,
+                written_language=written_language,
+                job_id=job_id,
+            )
+            if cl_candidate is not None:
+                candidates.append(cl_candidate)
+            elif (
+                written_language == "en"
+                and auto_transcription.detected_language not in (None, "en")
+                and "turbo" not in MODEL_SIZE.lower()
+            ):
+                # Local zero-API fallback for non-turbo models (large-v3-turbo does not support task=translate).
+                translate_audio = focused_path or wav_path
+                tr_transcription = _transcribe_with_word_timestamps(
+                    translate_audio,
+                    lyrics_text=None,
+                    job_id=job_id,
+                    beam_size=1,
+                    vad_filter=False,
+                    pass_name="whisper_translate",
+                    force_auto_language=True,
+                    task="translate",
+                )
+                tr_candidate = _build_candidate_result(
+                    lyrics_lines,
+                    tr_transcription.words,
+                    duration_ms,
+                    detected_language=auto_transcription.detected_language,
+                    language_probability=auto_transcription.language_probability,
+                    transcription_pass="whisper_translate",
+                )
+                if tr_candidate.report is not None:
+                    tr_candidate.report["cross_lingual"] = True
+                    tr_candidate.report["written_language"] = written_language
+                    tr_candidate.report["sung_language"] = auto_transcription.detected_language
+                    tr_candidate.report["cross_lingual_backend"] = "whisper:translate"
+                candidates.append(tr_candidate)
 
     result = max(candidates, key=_candidate_score) if candidates else _build_candidate_result(
         lyrics_lines,
